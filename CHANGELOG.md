@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file.
 ### Changed
 
 - Cache maintenance no longer pauses cache hits while it checks stored content objects, and each pass now reads only the objects that are actually present. A large cache with many legacy files therefore stays responsive, and a pass takes time proportional to the stored objects rather than the number of cached files.
+- Cached artifacts are streamed from disk in larger chunks, substantially shortening the time to serve a large cached file.
 
 ## [0.3.1]
 

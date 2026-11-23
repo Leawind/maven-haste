@@ -32,6 +32,10 @@ pub const HEALTH_PATH: &str = "/api/v1/health";
 const CACHE_STATS_PATH: &str = "/api/v1/cache/stats";
 const CONFIG_RELOAD_PATH: &str = "/api/v1/config/reload";
 const METRICS_PATH: &str = "/api/v1/metrics";
+/// Read buffer used to stream a cached body. Tokio dispatches every read of a
+/// file handle to the blocking pool, so a larger buffer cuts the per-read
+/// overhead for large artifacts.
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
 static BYTES_SERVED: AtomicU64 = AtomicU64::new(0);
 static INTERRUPTED_REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -606,7 +610,10 @@ async fn cached_response(
                         "cached file is unavailable",
                     );
                 }
-                Body::from_stream(ReaderStream::new(file.take(length)))
+                Body::from_stream(ReaderStream::with_capacity(
+                    file.take(length),
+                    STREAM_BUFFER_BYTES,
+                ))
             }
             None => {
                 tracing::error!(path = %cached.file_path.display(), "cached file handle is missing");
