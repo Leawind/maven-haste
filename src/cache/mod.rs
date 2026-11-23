@@ -622,6 +622,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serves_cached_files_while_object_collection_waits_for_the_publication_lock() {
+        use crate::cache::io::{lock_objects, object_path};
+        let directory = TempDir::new().unwrap();
+        let (cache, database) = test_cache(&directory, None).await;
+        let path = "com/example/demo/1.0/demo-1.0.jar";
+        add_record(&cache, &database, path, b"cached", 1, "test").await;
+        let orphan = object_path(
+            &cache.inner.storage.root,
+            &to_hex(&Sha256::digest(b"orphan")),
+        )
+        .unwrap();
+        fs::create_dir_all(orphan.parent().unwrap()).await.unwrap();
+        fs::write(&orphan, b"orphan").await.unwrap();
+        // Another server or CLI process holds the publication lock.
+        let blocker = lock_objects(&cache.inner.storage.root).await.unwrap();
+        let maintenance = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.run_maintenance().await })
+        };
+        // Give maintenance time to reach the publication lock.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !maintenance.is_finished(),
+            "maintenance waits for the publication lock"
+        );
+        assert!(
+            orphan.exists(),
+            "nothing is collected while the lock is held"
+        );
+
+        let request = MavenPath::parse(&format!("/maven/{path}"), "/maven").unwrap();
+        let cached = tokio::time::timeout(Duration::from_secs(2), cache.get(&request))
+            .await
+            .expect("a cache hit must not wait for object collection")
+            .unwrap();
+        assert_eq!(fs::read(&cached.file_path).await.unwrap(), b"cached");
+        drop(cached);
+
+        drop(blocker);
+        tokio::time::timeout(Duration::from_secs(5), maintenance)
+            .await
+            .expect("maintenance finishes after the publication lock is released")
+            .unwrap()
+            .unwrap();
+        assert!(!orphan.exists());
+    }
+
+    #[tokio::test]
     async fn publication_finishes_when_the_requesting_task_is_canceled() {
         use crate::cache::io::{lock_objects, temporary_path, write_temporary};
         use crate::cache::types::PreparedFile;
@@ -647,13 +695,9 @@ mod tests {
                 }])
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while cache.inner.lifecycle.try_read().is_ok() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        // The publication blocks on the lock, so it cannot finish yet.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "publication waits for the lock");
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         drop(blocker);

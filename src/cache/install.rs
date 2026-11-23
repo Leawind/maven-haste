@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io::ErrorKind;
+use std::path::PathBuf;
 
 use tokio::fs;
 
@@ -11,6 +12,13 @@ use crate::cache::io::{
 use crate::cache::types::PreparedFile;
 use crate::cache::{CacheFailure, RemovalStats};
 use crate::db::{ArtifactRecord, NegativeCacheEntry};
+
+/// Files selected for removal during one collection pass. The plan is built
+/// without the lifecycle lock and applied once that lock is held.
+struct ObjectCollection {
+    legacy_files: Vec<PathBuf>,
+    orphan_objects: Vec<PathBuf>,
+}
 
 impl crate::cache::CacheManager {
     pub(crate) async fn install_bundle(
@@ -45,8 +53,10 @@ impl crate::cache::CacheManager {
         files: &[PreparedFile],
         source: Option<&ArtifactRecord>,
     ) -> Result<bool, CacheFailure> {
-        let lifecycle = self.inner.lifecycle.write().await;
+        // Wait for the cross-process publication lock before taking the
+        // lifecycle lock, so a cache hit is never blocked by another process.
         let publication_lock = lock_objects(&self.inner.storage.root).await?;
+        let lifecycle = self.inner.lifecycle.write().await;
         if let Some(source) = source {
             let current = self
                 .inner
@@ -129,8 +139,8 @@ impl crate::cache::CacheManager {
                 }
             }
         }
-        drop(publication_lock);
         drop(lifecycle);
+        drop(publication_lock);
         let protected = files
             .iter()
             .map(|file| file.relative.as_str())
@@ -197,64 +207,74 @@ impl crate::cache::CacheManager {
         &self,
         records: Vec<ArtifactRecord>,
     ) -> Result<RemovalStats, CacheFailure> {
-        let _lifecycle = self.inner.lifecycle.write().await;
         let _publication_lock = lock_objects(&self.inner.storage.root).await?;
         let mut removed_paths = Vec::new();
         let mut stats = RemovalStats { files: 0, bytes: 0 };
-        for record in records {
-            let Some(record) = self
-                .inner
-                .database
-                .get(&record.path)
-                .await
-                .map_err(internal)?
-            else {
-                continue;
-            };
-            if self.path_is_busy(&record.path) {
-                continue;
-            }
-            let file_path = recorded_file_path(&self.inner.storage.root, &record)
-                .await
-                .map_err(internal)?;
-            if file_path.starts_with(self.inner.storage.root.join(".maven-haste/objects")) {
-                stats.files += 1;
-                stats.bytes = stats.bytes.saturating_add(record.file_size.max(0) as u64);
-                removed_paths.push(record.path);
-                continue;
-            }
-            match fs::remove_file(&file_path).await {
-                Ok(()) => {
+        {
+            let _lifecycle = self.inner.lifecycle.write().await;
+            for record in records {
+                let Some(record) = self
+                    .inner
+                    .database
+                    .get(&record.path)
+                    .await
+                    .map_err(internal)?
+                else {
+                    continue;
+                };
+                if self.path_is_busy(&record.path) {
+                    continue;
+                }
+                let file_path = recorded_file_path(&self.inner.storage.root, &record)
+                    .await
+                    .map_err(internal)?;
+                if file_path.starts_with(self.inner.storage.root.join(".maven-haste/objects")) {
                     stats.files += 1;
                     stats.bytes = stats.bytes.saturating_add(record.file_size.max(0) as u64);
                     removed_paths.push(record.path);
-                    remove_empty_parents(file_path.parent(), &self.inner.storage.root).await;
+                    continue;
                 }
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    stats.bytes = stats.bytes.saturating_add(record.file_size.max(0) as u64);
-                    removed_paths.push(record.path);
-                }
-                Err(error) => {
-                    tracing::warn!(path = %file_path.display(), %error, "failed to remove cached file");
+                match fs::remove_file(&file_path).await {
+                    Ok(()) => {
+                        stats.files += 1;
+                        stats.bytes = stats.bytes.saturating_add(record.file_size.max(0) as u64);
+                        removed_paths.push(record.path);
+                        remove_empty_parents(file_path.parent(), &self.inner.storage.root).await;
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        stats.bytes = stats.bytes.saturating_add(record.file_size.max(0) as u64);
+                        removed_paths.push(record.path);
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %file_path.display(), %error, "failed to remove cached file");
+                    }
                 }
             }
+            self.inner
+                .database
+                .delete_paths(removed_paths)
+                .await
+                .map_err(internal)?;
         }
-        self.inner
-            .database
-            .delete_paths(removed_paths)
-            .await
-            .map_err(internal)?;
         self.collect_objects_locked().await?;
         Ok(stats)
     }
 
     pub(crate) async fn collect_objects(&self) -> Result<(), CacheFailure> {
-        let _lifecycle = self.inner.lifecycle.write().await;
         let _publication_lock = lock_objects(&self.inner.storage.root).await?;
         self.collect_objects_locked().await
     }
 
+    /// Scans for removable files and then applies the removals under the
+    /// lifecycle write lock. The caller must hold the publication lock so the
+    /// set of referenced objects cannot change while the pass is planned.
     async fn collect_objects_locked(&self) -> Result<(), CacheFailure> {
+        let plan = self.plan_object_collection().await?;
+        let _lifecycle = self.inner.lifecycle.write().await;
+        self.apply_object_collection(plan).await
+    }
+
+    async fn plan_object_collection(&self) -> Result<ObjectCollection, CacheFailure> {
         // A reader may still own an older record after a newer bundle was
         // published. Such readers are tracked by object hash, so collection
         // never has to skip an entire pass just because some response is
@@ -270,6 +290,7 @@ impl crate::cache::CacheManager {
             .iter()
             .filter_map(|record| record.sha256.clone())
             .collect();
+        let mut legacy_files = Vec::new();
         // A legacy Maven-layout file can remain after its record moves to an
         // object. Retire that duplicate only when the replacement is verified.
         for record in &records {
@@ -286,16 +307,21 @@ impl crate::cache::CacheManager {
                             && size == record.file_size.max(0) as u64
                     })
             {
-                remove_file_if_exists(&legacy).await.map_err(internal)?;
-                remove_empty_parents(legacy.parent(), &self.inner.storage.root).await;
+                legacy_files.push(legacy);
             }
         }
         let objects = self.inner.storage.root.join(".maven-haste/objects");
         let mut entries = match fs::read_dir(&objects).await {
             Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(ObjectCollection {
+                    legacy_files,
+                    orphan_objects: Vec::new(),
+                });
+            }
             Err(error) => return Err(internal(error)),
         };
+        let mut orphan_objects = Vec::new();
         while let Some(entry) = entries.next_entry().await.map_err(internal)? {
             let name = entry.file_name();
             let Some(hash) = name.to_str() else { continue };
@@ -314,10 +340,22 @@ impl crate::cache::CacheManager {
                     .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
                     .is_some_and(|age| age >= self.inner.object_grace);
             if old_enough {
-                remove_file_if_exists(&entry.path())
-                    .await
-                    .map_err(internal)?;
+                orphan_objects.push(entry.path());
             }
+        }
+        Ok(ObjectCollection {
+            legacy_files,
+            orphan_objects,
+        })
+    }
+
+    async fn apply_object_collection(&self, plan: ObjectCollection) -> Result<(), CacheFailure> {
+        for legacy in plan.legacy_files {
+            remove_file_if_exists(&legacy).await.map_err(internal)?;
+            remove_empty_parents(legacy.parent(), &self.inner.storage.root).await;
+        }
+        for object in plan.orphan_objects {
+            remove_file_if_exists(&object).await.map_err(internal)?;
         }
         Ok(())
     }
