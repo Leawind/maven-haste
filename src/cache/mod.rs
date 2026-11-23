@@ -622,6 +622,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retires_legacy_files_only_after_the_object_size_and_digest_match() {
+        use crate::cache::io::object_path;
+        let directory = TempDir::new().unwrap();
+        let (cache, database) = test_cache(&directory, None).await;
+        for (path, content, accessed) in [
+            ("com/example/valid.jar", &b"valid"[..], 1),
+            ("com/example/missing.jar", &b"missing"[..], 2),
+            ("com/example/corrupt.jar", &b"corrupt"[..], 3),
+            ("com/example/truncated.jar", &b"truncated"[..], 4),
+        ] {
+            add_record(&cache, &database, path, content, accessed, "test").await;
+        }
+        let objects = cache.inner.storage.root.join(".maven-haste/objects");
+        fs::create_dir_all(&objects).await.unwrap();
+        fs::write(
+            object_path(
+                &cache.inner.storage.root,
+                &to_hex(&Sha256::digest(b"valid")),
+            )
+            .unwrap(),
+            b"valid",
+        )
+        .await
+        .unwrap();
+        fs::write(
+            object_path(
+                &cache.inner.storage.root,
+                &to_hex(&Sha256::digest(b"corrupt")),
+            )
+            .unwrap(),
+            b"corrupx",
+        )
+        .await
+        .unwrap();
+        fs::write(
+            object_path(
+                &cache.inner.storage.root,
+                &to_hex(&Sha256::digest(b"truncated")),
+            )
+            .unwrap(),
+            b"trunc",
+        )
+        .await
+        .unwrap();
+
+        cache.run_maintenance().await.unwrap();
+
+        let legacy = |path: &str| relative_file_path(&cache.inner.storage.root, path);
+        assert!(
+            !legacy("com/example/valid.jar").exists(),
+            "a verified object retires its legacy file"
+        );
+        assert!(
+            legacy("com/example/missing.jar").exists(),
+            "a missing object keeps the legacy file"
+        );
+        assert!(
+            legacy("com/example/corrupt.jar").exists(),
+            "an object with a different digest keeps the legacy file"
+        );
+        assert!(
+            legacy("com/example/truncated.jar").exists(),
+            "an object with a different size keeps the legacy file"
+        );
+    }
+
+    #[tokio::test]
     async fn serves_cached_files_while_object_collection_waits_for_the_publication_lock() {
         use crate::cache::io::{lock_objects, object_path};
         let directory = TempDir::new().unwrap();
@@ -667,6 +734,28 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!orphan.exists());
+    }
+
+    #[tokio::test]
+    async fn maintenance_with_nothing_to_collect_does_not_wait_for_active_responses() {
+        let directory = TempDir::new().unwrap();
+        let (cache, database) = test_cache(&directory, None).await;
+        add_record(
+            &cache,
+            &database,
+            "com/example/demo/1.0/demo-1.0.jar",
+            b"cached",
+            1,
+            "test",
+        )
+        .await;
+        // A response verifying its file holds the serve lock until it is done.
+        let response = cache.inner.lifecycle.read().await;
+        tokio::time::timeout(Duration::from_secs(2), cache.run_maintenance())
+            .await
+            .expect("a pass that collects nothing must not wait for active responses")
+            .unwrap();
+        drop(response);
     }
 
     #[tokio::test]

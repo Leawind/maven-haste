@@ -164,6 +164,17 @@ SELECT path, group_id, artifact_id, version, file_type, upstream, sha1, sha256, 
  LIMIT :limit
 /
 
+-- name: records_for_objects?
+--
+-- Returns the path, object digest, and expected size of records that reference
+-- one of the supplied content objects.
+--
+-- param: hashes: &str
+SELECT path, sha256, file_size
+  FROM artifacts
+ WHERE sha256 IN (:hashes)
+/
+
 -- name: records_with_prefix?
 --
 -- Returns artifact records matching an exact path or its descendants.

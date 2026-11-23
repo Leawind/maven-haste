@@ -23,6 +23,10 @@ PRAGMA busy_timeout=5000;
 PRAGMA case_sensitive_like=ON;
 "#;
 
+/// Bounds the digest list of one object lookup so a single statement keeps a
+/// small text size and a modest number of bound parameters.
+const OBJECT_HASH_CHUNK: usize = 256;
+
 // Schema migrations embedded from the `migrations/` directory at build time
 // (see `build.rs`), which is the single source of truth: adding a migration is
 // just adding a `NUM-NAME.sql` file to that directory. Migrations run in
@@ -59,6 +63,15 @@ pub struct ArtifactRecord {
 pub struct NegativeCacheEntry {
     pub repository_id: String,
     pub observed_at: i64,
+}
+
+/// The record fields needed to verify and retire a legacy file for a content
+/// object that is present on disk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ObjectRecord {
+    pub path: String,
+    pub sha256: String,
+    pub file_size: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -338,6 +351,34 @@ impl Database {
                 records.push(artifact_from_row(row)?);
                 Ok(())
             })?;
+            Ok(records)
+        })
+        .await
+    }
+
+    /// Returns the records that reference one of the given content objects.
+    /// The digest list is queried in bounded chunks, and records without a
+    /// SHA-256 never match.
+    pub(crate) async fn records_for_objects(
+        &self,
+        hashes: Vec<String>,
+    ) -> Result<Vec<ObjectRecord>, AppError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_connection(move |connection| {
+            let mut records = Vec::new();
+            for chunk in hashes.chunks(OBJECT_HASH_CHUNK) {
+                let chunk = chunk.iter().map(String::as_str).collect::<Vec<_>>();
+                connection.records_for_objects(&chunk, |row| {
+                    records.push(ObjectRecord {
+                        path: row.get(0)?,
+                        sha256: row.get(1)?,
+                        file_size: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    });
+                    Ok(())
+                })?;
+            }
             Ok(records)
         })
         .await
@@ -699,6 +740,76 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    fn record_for_test(path: &str, sha256: Option<&str>, file_size: i64) -> ArtifactRecord {
+        ArtifactRecord {
+            path: path.into(),
+            group_id: "com.example".into(),
+            artifact_id: "demo".into(),
+            version: "1.0".into(),
+            file_type: "jar".into(),
+            upstream: "central".into(),
+            sha1: None,
+            sha256: sha256.map(str::to_owned),
+            etag: None,
+            last_modified: None,
+            file_size,
+            created_at: 123,
+            last_refresh_attempt: None,
+            last_accessed: 123,
+            request_count: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn finds_records_for_object_digests_across_query_chunks() {
+        let directory = TempDir::new().unwrap();
+        let database = Database::open(&directory.path().join("cache.db"))
+            .await
+            .unwrap();
+        let count = OBJECT_HASH_CHUNK + 17;
+        let mut records = Vec::new();
+        for index in 0..count {
+            let sha256 = format!("{index:064x}");
+            records.push(record_for_test(
+                &format!("com/example/demo-{index}.jar"),
+                Some(&sha256),
+                index as i64,
+            ));
+        }
+        records.push(record_for_test("com/example/no-digest.jar", None, 7));
+        database.upsert_many(records).await.unwrap();
+
+        let mut hashes = (0..count)
+            .map(|index| format!("{index:064x}"))
+            .collect::<Vec<_>>();
+        hashes.push(format!("{count:064x}"));
+        let found = database.records_for_objects(hashes).await.unwrap();
+
+        let mut expected = (0..count)
+            .map(|index| {
+                (
+                    format!("com/example/demo-{index}.jar"),
+                    format!("{index:064x}"),
+                    index as i64,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut actual = found
+            .into_iter()
+            .map(|record| (record.path, record.sha256, record.file_size))
+            .collect::<Vec<_>>();
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected);
+        assert!(
+            database
+                .records_for_objects(Vec::new())
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 
