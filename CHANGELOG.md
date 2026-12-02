@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.3]
+
+### Added
+
+- Repositories accept `checksum_policy` with the values `fail` (the default), `warn`, and `ignore`. `warn` serves content whose published checksum does not match the downloaded bytes and logs the mismatch, so a repository that publishes stale checksums stays usable; `ignore` skips checksum verification for that repository entirely.
+
+### Changed
+
+- A checksum mismatch now reports the mismatch itself: the `502` response body names the checksum file, the checksum it declares, and the hash of the downloaded bytes, instead of the generic upstream failure message.
+- A checksum mismatch no longer counts toward the repository's circuit breaker, so one artifact with a stale published checksum cannot stop the repository from serving its other artifacts.
+
 ## [0.3.2]
 
 ### Changed
