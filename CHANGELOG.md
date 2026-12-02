@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.2]
+
 ### Changed
 
 - Cache maintenance no longer pauses cache hits while it checks stored content objects, and each pass now reads only the objects that are actually present. A large cache with many legacy files therefore stays responsive, and a pass takes time proportional to the stored objects rather than the number of cached files.
