@@ -14,6 +14,7 @@ use crate::cache::types::{
     ChecksumPrefetch, DownloadOutcome, DownloadedMain, FetchedChecksum, PassthroughFile,
     PreparedFetch, PreparedFile, SharedTemp, fetch_all_checksums,
 };
+use crate::config::ChecksumPolicy;
 use crate::db::ArtifactRecord;
 use crate::request_path::{CachePolicy, MavenPath};
 use crate::upstream::{
@@ -121,7 +122,7 @@ impl crate::cache::CacheManager {
                 self.log_not_found(request);
                 Err(CacheFailure::NotFound)
             }
-            PreparedFetch::Gateway | PreparedFetch::NotModified => Err(CacheFailure::Gateway),
+            PreparedFetch::NotModified => Err(CacheFailure::Gateway),
         }
     }
 
@@ -157,7 +158,6 @@ impl crate::cache::CacheManager {
                 self.log_not_found(request);
                 self.record_refresh_attempt(request).await
             }
-            PreparedFetch::Gateway => Err(CacheFailure::Gateway),
         }
     }
 
@@ -196,6 +196,7 @@ impl crate::cache::CacheManager {
         };
         let mut excluded = HashSet::new();
         let mut upstream_failure = false;
+        let mut checksum_failure: Option<String> = None;
         let negative_enabled =
             request.policy() == CachePolicy::Mutable || runtime.cache.negative_cache_permanent;
         let mut negative = if negative_enabled {
@@ -247,12 +248,17 @@ impl crate::cache::CacheManager {
                     // The checksum files are fetched while the main body
                     // streams, so a slow artifact download no longer waits on
                     // extra checksum round-trips afterwards.
-                    let prefetch = self.start_checksum_prefetch(
-                        runtime.upstream.clone(),
-                        request,
-                        &origin.repository,
-                        priority,
-                    );
+                    let prefetch =
+                        if upstream.checksum_policy(&origin.repository) == ChecksumPolicy::Ignore {
+                            ChecksumPrefetch::none()
+                        } else {
+                            self.start_checksum_prefetch(
+                                runtime.upstream.clone(),
+                                request,
+                                &origin.repository,
+                                priority,
+                            )
+                        };
                     let downloaded = match self
                         .download_main(upstream, request, &origin, response, priority)
                         .await
@@ -284,10 +290,14 @@ impl crate::cache::CacheManager {
                     {
                         Ok(files) => return Ok(PreparedFetch::Bundle(files)),
                         Err(BundleError::Unstable(error)) => {
+                            // The repository answered and its body was
+                            // downloaded; only the published checksum
+                            // disagrees. That is a content problem, not an
+                            // availability one, so it must not count toward
+                            // the circuit breaker.
                             upstream_failure = true;
                             excluded.insert(origin.repository.clone());
-                            upstream.record_body_failure(&origin.circuit);
-                            tracing::warn!(upstream = %origin.repository, %error, "upstream content remained unstable");
+                            checksum_failure = Some(error);
                         }
                         Err(BundleError::Internal(error)) => return Err(error),
                     }
@@ -302,9 +312,17 @@ impl crate::cache::CacheManager {
                     }
                     return Ok(PreparedFetch::NotModified);
                 }
-                FetchResult::NotFound if upstream_failure => return Ok(PreparedFetch::Gateway),
+                FetchResult::NotFound if upstream_failure => {
+                    return Err(checksum_failure
+                        .map(CacheFailure::ChecksumMismatch)
+                        .unwrap_or(CacheFailure::Gateway));
+                }
                 FetchResult::NotFound => return Ok(PreparedFetch::NotFound),
-                FetchResult::GatewayFailure => return Ok(PreparedFetch::Gateway),
+                FetchResult::GatewayFailure => {
+                    return Err(checksum_failure
+                        .map(CacheFailure::ChecksumMismatch)
+                        .unwrap_or(CacheFailure::Gateway));
+                }
             }
         }
     }
@@ -549,11 +567,21 @@ impl crate::cache::CacheManager {
         if request.is_checksum() {
             return Ok(initial);
         }
+        let policy = upstream.checksum_policy(repository);
+        if policy == ChecksumPolicy::Ignore {
+            return Ok(initial);
+        }
+        // `warn` tolerates a mismatch, so it verifies the first download only
+        // instead of re-downloading content it is going to serve anyway.
+        let attempts = match policy {
+            ChecksumPolicy::Fail => MAX_CHECKSUM_VALIDATION_ATTEMPTS,
+            _ => 1,
+        };
 
         let mut prefetched = prefetch.resolve().await;
         let mut rejected = Vec::new();
         let mut candidate = initial;
-        for attempt in 1..=MAX_CHECKSUM_VALIDATION_ATTEMPTS {
+        for attempt in 1..=attempts {
             let issues = self
                 .checksum_issues(
                     upstream,
@@ -577,20 +605,37 @@ impl crate::cache::CacheManager {
                 return Ok(candidate);
             }
 
-            rejected.push(candidate);
-            if attempt == MAX_CHECKSUM_VALIDATION_ATTEMPTS {
-                let hashes = rejected
+            if attempt == attempts {
+                let reason = issues.join("; ");
+                if policy == ChecksumPolicy::Warn {
+                    tracing::warn!(
+                        upstream = %repository,
+                        path = request.relative(),
+                        issue = %reason,
+                        "serving content despite an upstream checksum mismatch"
+                    );
+                    cleanup_downloads(&rejected).await;
+                    return Ok(candidate);
+                }
+                let mut hashes = rejected
                     .iter()
                     .map(|download| download.sha256.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .collect::<Vec<_>>();
+                hashes.push(candidate.sha256.as_str());
+                tracing::warn!(
+                    upstream = %repository,
+                    path = request.relative(),
+                    attempts = attempt,
+                    hashes = %hashes.join(", "),
+                    issue = %reason,
+                    "upstream content remained unstable"
+                );
+                rejected.push(candidate);
                 cleanup_downloads(&rejected).await;
-                return Err(BundleError::Unstable(format!(
-                    "{} produced {attempt} unverified downloads with SHA-256 values {hashes}: {}",
-                    request.relative(),
-                    issues.join("; ")
-                )));
+                return Err(BundleError::Unstable(reason));
             }
+
+            rejected.push(candidate);
 
             let retry = match upstream
                 .fetch_from(repository, request.relative(), priority)
@@ -603,12 +648,15 @@ impl crate::cache::CacheManager {
                 _ => None,
             };
             let Some(retry) = retry else {
+                let reason = issues.join("; ");
+                tracing::warn!(
+                    upstream = %repository,
+                    path = request.relative(),
+                    issue = %reason,
+                    "checksum mismatch and retry failed"
+                );
                 cleanup_downloads(&rejected).await;
-                return Err(BundleError::Unstable(format!(
-                    "checksum mismatch and retry failed for {}: {}",
-                    request.relative(),
-                    issues.join("; ")
-                )));
+                return Err(BundleError::Unstable(reason));
             };
             candidate = retry;
         }
@@ -653,7 +701,7 @@ impl crate::cache::CacheManager {
                         .to_ascii_lowercase();
                     if parsed != *expected {
                         issues.push(format!(
-                            "{relative} expected {expected}, upstream supplied {parsed}"
+                            "{relative} declares {parsed}, content hashes to {expected}"
                         ));
                     }
                 }

@@ -139,6 +139,8 @@ A repository can serve from several upstream URLs: set either `url` or `urls`, a
 
 When an upstream lacks a file, fails, or returns content that still cannot be verified against its checksums after retries, the service continues to the next upstream where applicable. Redirects are followed only to origins (scheme, host, and port) explicitly listed in the configured repository URLs.
 
+Published checksums are enforced per repository through `checksum_policy`. The default, `fail`, rejects content whose published checksum does not match the downloaded bytes and falls back to another repository; when no repository can serve verified content, the response is `502` and its body names the checksum file, the checksum it declares, and the hash of the bytes actually downloaded. Set `warn` to serve that content anyway and log the mismatch, which keeps a repository with stale checksums usable, or `ignore` to skip checksum verification for the repository entirely. Both options trade integrity for availability, so scope them to the repository that needs it.
+
 Metadata documents are cached as the first successful response from the ordered candidates. Maven Haste does not combine `maven-metadata.xml` documents from several repositories; if dynamic versions or version ranges must see every version, route each artifact family to one upstream that already aggregates its repositories, or keep the original repositories configured in the build tool.
 
 ### Upstream Authentication and TLS

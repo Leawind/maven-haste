@@ -759,6 +759,22 @@ impl Default for CircuitBreakerConfig {
     }
 }
 
+/// How strictly the checksums published by one repository are enforced for
+/// content downloaded from it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecksumPolicy {
+    /// Reject content whose published checksum does not match the downloaded
+    /// bytes, and fall back to another repository. This is the default.
+    #[default]
+    Fail,
+    /// Serve the downloaded content and log the mismatch, so a repository
+    /// with stale checksums stays usable.
+    Warn,
+    /// Do not fetch or compare the published checksums at all.
+    Ignore,
+}
+
 /// One upstream Maven repository; at least one entry is required.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct RepositoryConfig {
@@ -794,6 +810,12 @@ pub struct RepositoryConfig {
     /// previously cached content is still served and nothing is deleted.
     #[serde(default = "default_true")]
     pub cache_writes: bool,
+    /// Checksum policy for content downloaded from this repository; defaults
+    /// to `fail`. `warn` serves content whose published checksum does not
+    /// match and logs the mismatch, and `ignore` skips checksum verification
+    /// entirely.
+    #[serde(default)]
+    pub checksum_policy: ChecksumPolicy,
     /// Extra request headers sent to this repository, for example an API key
     /// or a vendor-specific header. Values support `${ENV_VAR}` expansion.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2820,6 +2842,80 @@ cache_writes = false
 
         let cli1 = &cli(&path);
         assert!(!Config::load(cli1).unwrap().config.repositories[0].cache_writes);
+    }
+
+    #[test]
+    fn parses_checksum_policy_default_fail() {
+        let directory = TempDir::new().unwrap();
+        let path = write_config(
+            &directory,
+            r#"
+[storage]
+root = "repository"
+
+[[repositories]]
+id = "central"
+url = "https://repo.example/"
+"#,
+        );
+
+        let cli1 = &cli(&path);
+        assert_eq!(
+            Config::load(cli1).unwrap().config.repositories[0].checksum_policy,
+            ChecksumPolicy::Fail
+        );
+    }
+
+    #[test]
+    fn parses_checksum_policy_values() {
+        for (value, expected) in [
+            ("fail", ChecksumPolicy::Fail),
+            ("warn", ChecksumPolicy::Warn),
+            ("ignore", ChecksumPolicy::Ignore),
+        ] {
+            let directory = TempDir::new().unwrap();
+            let path = write_config(
+                &directory,
+                &format!(
+                    r#"
+[storage]
+root = "repository"
+
+[[repositories]]
+id = "central"
+url = "https://repo.example/"
+checksum_policy = "{value}"
+"#
+                ),
+            );
+
+            let cli1 = &cli(&path);
+            assert_eq!(
+                Config::load(cli1).unwrap().config.repositories[0].checksum_policy,
+                expected,
+                "unexpected policy for {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_an_unknown_checksum_policy() {
+        let directory = TempDir::new().unwrap();
+        let path = write_config(
+            &directory,
+            r#"
+[storage]
+root = "repository"
+
+[[repositories]]
+id = "central"
+url = "https://repo.example/"
+checksum_policy = "sometimes"
+"#,
+        );
+
+        let cli1 = &cli(&path);
+        assert!(Config::load(cli1).is_err());
     }
 
     #[test]

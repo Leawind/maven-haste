@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 
 use crate::cache::io::to_hex;
 use crate::circuit::CircuitBreaker;
-use crate::config::{CircuitBreakerConfig, RepositoryConfig, UpstreamConfig};
+use crate::config::{ChecksumPolicy, CircuitBreakerConfig, RepositoryConfig, UpstreamConfig};
 use crate::error::AppError;
 use crate::routing::RouteEngine;
 
@@ -664,6 +664,15 @@ impl UpstreamClient {
         self.circuits.record_failure(repository);
     }
 
+    /// The checksum policy configured for one repository id; unknown ids
+    /// follow the default policy.
+    pub fn checksum_policy(&self, repository: &str) -> ChecksumPolicy {
+        self.routes
+            .repository(repository)
+            .map(|repository| repository.checksum_policy)
+            .unwrap_or_default()
+    }
+
     pub fn statuses(&self) -> Vec<UpstreamStatus> {
         self.routes
             .repositories()
@@ -1037,6 +1046,7 @@ mod tests {
                 max_concurrency: None,
                 rules: Vec::new(),
                 cache_writes: true,
+                checksum_policy: ChecksumPolicy::default(),
                 headers: Default::default(),
                 username: None,
                 password: None,
@@ -1050,6 +1060,7 @@ mod tests {
                 max_concurrency: None,
                 rules: Vec::new(),
                 cache_writes: true,
+                checksum_policy: ChecksumPolicy::default(),
                 headers: Default::default(),
                 username: None,
                 password: None,
@@ -1093,6 +1104,7 @@ mod tests {
             max_concurrency: None,
             rules: Vec::new(),
             cache_writes: true,
+            checksum_policy: ChecksumPolicy::default(),
             headers: Default::default(),
             username: None,
             password: None,
@@ -1112,6 +1124,7 @@ mod tests {
             max_concurrency: None,
             rules: Vec::new(),
             cache_writes: true,
+            checksum_policy: ChecksumPolicy::default(),
             headers: Default::default(),
             username: None,
             password: None,

@@ -16,8 +16,8 @@ use axum::routing::{any, get};
 use http_body_util::BodyExt;
 use maven_haste::cache::CacheManager;
 use maven_haste::config::{
-    CacheConfig, CircuitBreakerConfig, Config, LoggingConfig, RepositoryConfig, ServerConfig,
-    StorageConfig, UpstreamConfig,
+    CacheConfig, ChecksumPolicy, CircuitBreakerConfig, Config, LoggingConfig, RepositoryConfig,
+    ServerConfig, StorageConfig, UpstreamConfig,
 };
 use maven_haste::db::Database;
 use maven_haste::server::router;
@@ -1918,7 +1918,7 @@ async fn stable_checksum_mismatch_falls_back_to_next_repository() {
         .iter()
         .find(|upstream| upstream["id"] == "bad")
         .unwrap();
-    assert_eq!(bad_status["failures"], 1);
+    assert_eq!(bad_status["failures"], 0);
     bad_task.abort();
     good_task.abort();
 }
@@ -2075,6 +2075,177 @@ async fn unstable_checksum_mismatch_falls_back_to_next_repository() {
     assert_eq!(good_calls.load(Ordering::SeqCst), 4);
     bad_task.abort();
     good_task.abort();
+}
+
+#[tokio::test]
+async fn serves_content_despite_a_checksum_mismatch_when_the_policy_is_warn() {
+    let upstream = Router::new().route(
+        "/{*path}",
+        get(|OriginalUri(uri): OriginalUri| async move {
+            if uri.path().ends_with(".sha1") {
+                Response::new(Body::from(
+                    "0000000000000000000000000000000000000000
+",
+                ))
+            } else if is_checksum_uri(&uri) {
+                error_response(StatusCode::NOT_FOUND, "missing checksum")
+            } else {
+                Response::new(Body::from("abc"))
+            }
+        }),
+    );
+    let (url, task) = spawn_upstream(upstream).await;
+    let directory = TempDir::new().unwrap();
+    let (app, _) = test_app(
+        &directory,
+        vec![repository_with_policy(
+            "lenient",
+            &url,
+            ChecksumPolicy::Warn,
+        )],
+    )
+    .await;
+
+    let response = request(&app, Method::GET, ARTIFACT_PATH).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await, "abc");
+    // The checksum the proxy publishes describes the bytes it serves, not the
+    // stale checksum file of the repository.
+    assert_eq!(
+        body(request(&app, Method::GET, &format!("{ARTIFACT_PATH}.sha1")).await).await,
+        "a9993e364706816aba3e25717850c26c9cd0d89d
+"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn skips_checksum_requests_when_the_policy_is_ignore() {
+    let checksum_calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = Arc::clone(&checksum_calls);
+    let upstream = Router::new().route(
+        "/{*path}",
+        get(move |OriginalUri(uri): OriginalUri| {
+            let calls = Arc::clone(&handler_calls);
+            async move {
+                if is_checksum_uri(&uri) {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    return Response::new(Body::from(
+                        "0000000000000000000000000000000000000000
+",
+                    ));
+                }
+                Response::new(Body::from("abc"))
+            }
+        }),
+    );
+    let (url, task) = spawn_upstream(upstream).await;
+    let directory = TempDir::new().unwrap();
+    let (app, _) = test_app(
+        &directory,
+        vec![repository_with_policy(
+            "unverified",
+            &url,
+            ChecksumPolicy::Ignore,
+        )],
+    )
+    .await;
+
+    let response = request(&app, Method::GET, ARTIFACT_PATH).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await, "abc");
+    assert_eq!(
+        checksum_calls.load(Ordering::SeqCst),
+        0,
+        "the ignore policy must not fetch checksum files"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn names_the_checksum_mismatch_in_the_gateway_response() {
+    let upstream = Router::new().route(
+        "/{*path}",
+        get(|OriginalUri(uri): OriginalUri| async move {
+            if uri.path().ends_with(".sha1") {
+                Response::new(Body::from(
+                    "0000000000000000000000000000000000000000
+",
+                ))
+            } else if is_checksum_uri(&uri) {
+                error_response(StatusCode::NOT_FOUND, "missing checksum")
+            } else {
+                Response::new(Body::from("abc"))
+            }
+        }),
+    );
+    let (url, task) = spawn_upstream(upstream).await;
+    let directory = TempDir::new().unwrap();
+    let (app, _) = test_app(&directory, vec![repository("mismatched", &url, &[])]).await;
+
+    let response = request(&app, Method::GET, ARTIFACT_PATH).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let message = body(response).await;
+    assert!(
+        message.contains("upstream checksum mismatch"),
+        "unexpected body: {message}"
+    );
+    assert!(
+        message.contains("demo-1.0.jar.sha1 declares"),
+        "unexpected body: {message}"
+    );
+    assert!(
+        message.contains("0000000000000000000000000000000000000000"),
+        "unexpected body: {message}"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn checksum_mismatch_does_not_open_the_circuit_breaker() {
+    let upstream = Router::new().route(
+        "/{*path}",
+        get(|OriginalUri(uri): OriginalUri| async move {
+            let path = uri.path();
+            if path.ends_with(".sha1") && path.contains("broken") {
+                Response::new(Body::from(
+                    "0000000000000000000000000000000000000000
+",
+                ))
+            } else if is_checksum_uri(&uri) {
+                error_response(StatusCode::NOT_FOUND, "missing checksum")
+            } else if path.contains("broken") {
+                Response::new(Body::from("abc"))
+            } else {
+                Response::new(Body::from("xyz"))
+            }
+        }),
+    );
+    let (url, task) = spawn_upstream(upstream).await;
+    let directory = TempDir::new().unwrap();
+    let (app, _) = test_app(&directory, vec![repository("mismatched", &url, &[])]).await;
+    let broken = "/maven/com/example/broken/1.0/broken-1.0.jar";
+    let healthy = "/maven/com/example/healthy/1.0/healthy-1.0.jar";
+
+    for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+        let response = request(&app, Method::GET, broken).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    let response = request(&app, Method::GET, healthy).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a checksum mismatch must not stop the repository from serving other artifacts"
+    );
+    assert_eq!(body(response).await, "xyz");
+
+    let stats: Value =
+        serde_json::from_str(&body(request(&app, Method::GET, "/api/v1/cache/stats").await).await)
+            .unwrap();
+    assert_eq!(stats["upstreams"][0]["failures"], 0);
+    assert_eq!(stats["upstreams"][0]["circuit"], "closed");
+    task.abort();
 }
 
 #[tokio::test]
@@ -3103,11 +3274,22 @@ fn repository_with_cache(
         max_concurrency: None,
         rules: rules.iter().map(|rule| (*rule).into()).collect(),
         cache_writes,
+        checksum_policy: ChecksumPolicy::default(),
         headers: Default::default(),
         username: None,
         password: None,
         bearer_token: None,
     }
+}
+
+fn repository_with_policy(
+    id: &str,
+    url: &Url,
+    checksum_policy: ChecksumPolicy,
+) -> RepositoryConfig {
+    let mut repository = repository(id, url, &[]);
+    repository.checksum_policy = checksum_policy;
+    repository
 }
 
 fn repository_with_urls(id: &str, urls: &[Url], rules: &[&str]) -> RepositoryConfig {
@@ -3119,6 +3301,7 @@ fn repository_with_urls(id: &str, urls: &[Url], rules: &[&str]) -> RepositoryCon
         max_concurrency: None,
         rules: rules.iter().map(|rule| (*rule).into()).collect(),
         cache_writes: true,
+        checksum_policy: ChecksumPolicy::default(),
         headers: Default::default(),
         username: None,
         password: None,

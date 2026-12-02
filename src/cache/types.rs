@@ -63,7 +63,6 @@ pub(crate) enum PreparedFetch {
     Bundle(Vec<PreparedFile>),
     NotModified,
     NotFound,
-    Gateway,
 }
 
 /// A fully downloaded artifact that is ready to be atomically installed.

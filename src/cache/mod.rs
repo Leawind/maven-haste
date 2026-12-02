@@ -188,6 +188,8 @@ pub enum CacheFailure {
     NotFound,
     #[error("all eligible upstream repositories failed")]
     Gateway,
+    #[error("upstream checksum mismatch: {0}")]
+    ChecksumMismatch(String),
     #[error("offline mode: the artifact is not cached")]
     Offline,
     #[error("cache operation failed: {0}")]
@@ -418,7 +420,8 @@ mod tests {
     use super::*;
     use crate::cache::io::{relative_file_path, to_hex};
     use crate::config::{
-        CircuitBreakerConfig, Config, LoggingConfig, RepositoryConfig, ServerConfig, UpstreamConfig,
+        ChecksumPolicy, CircuitBreakerConfig, Config, LoggingConfig, RepositoryConfig,
+        ServerConfig, UpstreamConfig,
     };
     use crate::request_path::MavenPath;
 
@@ -453,6 +456,7 @@ mod tests {
                 max_concurrency: None,
                 rules: Vec::new(),
                 cache_writes,
+                checksum_policy: ChecksumPolicy::default(),
                 headers: Default::default(),
                 username: None,
                 password: None,

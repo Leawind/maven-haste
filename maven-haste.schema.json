@@ -46,6 +46,26 @@
             },
             "type": "object"
         },
+        "ChecksumPolicy": {
+            "description": "How strictly the checksums published by one repository are enforced for\ncontent downloaded from it.",
+            "oneOf": [
+                {
+                    "const": "fail",
+                    "description": "Reject content whose published checksum does not match the downloaded\nbytes, and fall back to another repository. This is the default.",
+                    "type": "string"
+                },
+                {
+                    "const": "warn",
+                    "description": "Serve the downloaded content and log the mismatch, so a repository\nwith stale checksums stays usable.",
+                    "type": "string"
+                },
+                {
+                    "const": "ignore",
+                    "description": "Do not fetch or compare the published checksums at all.",
+                    "type": "string"
+                }
+            ]
+        },
         "CircuitBreakerConfig": {
             "additionalProperties": false,
             "description": "Optional circuit-breaker settings; omit this table to use the defaults\nbelow.",
@@ -115,6 +135,11 @@
                     "default": true,
                     "description": "Per-repository cache switch; defaults to `true`. `false` stops writing\nnew artifacts, checksums, and negative entries from this repository:\npreviously cached content is still served and nothing is deleted.",
                     "type": "boolean"
+                },
+                "checksum_policy": {
+                    "$ref": "#/$defs/ChecksumPolicy",
+                    "default": "fail",
+                    "description": "Checksum policy for content downloaded from this repository; defaults\nto `fail`. `warn` serves content whose published checksum does not\nmatch and logs the mismatch, and `ignore` skips checksum verification\nentirely."
                 },
                 "headers": {
                     "additionalProperties": {

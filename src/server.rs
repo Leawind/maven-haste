@@ -296,6 +296,15 @@ fn failure_response(request: &MavenPath, error: CacheFailure) -> ArtifactRespons
             None,
             ResponseArtifacts::default(),
         ),
+        CacheFailure::ChecksumMismatch(reason) => (
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                format!("upstream checksum mismatch: {reason}"),
+            ),
+            "none",
+            None,
+            ResponseArtifacts::default(),
+        ),
         CacheFailure::Offline => (
             error_response(
                 StatusCode::SERVICE_UNAVAILABLE,

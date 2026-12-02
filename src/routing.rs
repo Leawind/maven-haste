@@ -99,6 +99,8 @@ fn glob_matches_from(
 mod tests {
     use url::Url;
 
+    use crate::config::ChecksumPolicy;
+
     use super::*;
 
     fn repository(id: &str, rules: &[&str]) -> RepositoryConfig {
@@ -110,6 +112,7 @@ mod tests {
             max_concurrency: None,
             rules: rules.iter().map(|rule| (*rule).into()).collect(),
             cache_writes: true,
+            checksum_policy: ChecksumPolicy::default(),
             headers: Default::default(),
             username: None,
             password: None,
