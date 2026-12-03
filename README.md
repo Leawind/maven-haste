@@ -131,7 +131,7 @@ maven-haste accepts and ignores the `$schema` key in any format, so annotated co
 
 ### Upstream Routing
 
-Repositories are tried in configuration order. `rules` is an ordered list of glob patterns matched against the Maven relative request path: the first matching rule determines whether the repository participates, `!` means exclude, `*` matches within one path segment, and `**` matches across `/`. Repositories without `rules` act as a global fallback.
+Repositories are tried in configuration order. `rules` is an ordered list of glob patterns matched against the Maven relative request path: the first matching rule determines whether the repository participates, `!` means exclude, `*` matches within one path segment, and `**` matches across `/`. Repositories without `rules` act as a global fallback. Each repository decides participation on its own, and requests consider every participating repository, so rules on one repository never remove another one; to stop a repository from serving a group of paths, change that repository's own rules.
 
 Repository ids are used for logging, statistics, and circuit breaker identification, and must consist only of lowercase ASCII letters, digits, underscores, and hyphens (e.g. `central`, `kikugie-releases`, `gradle-plugin`).
 
