@@ -18,7 +18,7 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "ADDR")]
     pub bind: Option<SocketAddr>,
 
-    /// Enable debug logging
+    /// Enable debug logging and show one line per request
     #[arg(short, long, global = true)]
     pub verbose: bool,
 

@@ -79,12 +79,17 @@ pub fn init(verbose: bool, config: &LoggingConfig) -> Result<LoggingGuard, AppEr
         .with_timer(ConsoleTime)
         .with_filter(console_filter.clone().and(filter_fn(|metadata| {
             metadata.target() != "maven_haste::access"
+                && metadata.target() != crate::diagnostics::AUDIT_TARGET
         })));
+    // Request lines are hidden by default, so the console shows what changed
+    // and what failed rather than every request. `-v`, or an explicit access
+    // directive in RUST_LOG, brings the full request stream back.
+    let show_requests = verbose || access_requested();
     let access_console = tracing_subscriber::fmt::layer()
         .event_format(AccessConsoleFormat)
-        .with_filter(console_filter.and(filter_fn(|metadata| {
-            metadata.target() == "maven_haste::access"
-        })));
+        .with_filter(filter_fn(move |metadata| {
+            show_requests && metadata.target() == "maven_haste::access"
+        }));
 
     if config.enabled {
         validate_directory(config)?;
@@ -103,7 +108,9 @@ pub fn init(verbose: bool, config: &LoggingConfig) -> Result<LoggingGuard, AppEr
         let file_layer = tracing_subscriber::fmt::layer()
             .json()
             .with_writer(writer)
-            .with_filter(file_filter);
+            .with_filter(file_filter.and(filter_fn(|metadata| {
+                metadata.target() != crate::diagnostics::ALERT_TARGET
+            })));
         tracing_subscriber::registry()
             .with(console)
             .with(access_console)
@@ -226,7 +233,11 @@ fn render_access(fields: &AccessFields) -> String {
     line
 }
 
-fn human_duration(millis: u64) -> String {
+fn access_requested() -> bool {
+    std::env::var("RUST_LOG").is_ok_and(|value| value.contains("access"))
+}
+
+pub(crate) fn human_duration(millis: u64) -> String {
     match millis {
         0 => "<1ms".to_owned(),
         1..1000 => format!("{millis}ms"),
@@ -234,7 +245,7 @@ fn human_duration(millis: u64) -> String {
     }
 }
 
-fn human_bytes(bytes: u64) -> String {
+pub(crate) fn human_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     match bytes {
         0 => "-".to_owned(),

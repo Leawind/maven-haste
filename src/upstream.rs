@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 use crate::cache::io::to_hex;
 use crate::circuit::CircuitBreaker;
 use crate::config::{ChecksumPolicy, CircuitBreakerConfig, RepositoryConfig, UpstreamConfig};
+use crate::diagnostics::{FailureKind, report};
 use crate::error::AppError;
 use crate::routing::RouteEngine;
 
@@ -132,6 +133,12 @@ pub struct UpstreamStatus {
     pub id: String,
     pub circuit: String,
     pub failures: u32,
+}
+
+/// The URL one request is sent to, plus the artifact path it stands for.
+struct FetchTarget<'a> {
+    url: Url,
+    relative_path: &'a str,
 }
 
 /// Extra request headers applied to a single upstream fetch: client
@@ -491,10 +498,11 @@ impl UpstreamClient {
             return;
         }
         if !proxy.unreachable.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                proxy = %crate::config::redact_url(&proxy.url),
-                error = %describe_error(error),
-                "upstream proxy is unreachable; skipping it until it recovers"
+            report(
+                FailureKind::ProxyUnreachable,
+                &crate::config::redact_url(&proxy.url),
+                "",
+                &describe_error(error),
             );
         }
     }
@@ -739,7 +747,14 @@ impl UpstreamClient {
                 };
 
                 match self
-                    .fetch_repository(&repository, &key, url, extras.as_ref(), priority, method)
+                    .fetch_repository(
+                        &repository,
+                        &key,
+                        FetchTarget { url, relative_path },
+                        extras.as_ref(),
+                        priority,
+                        method,
+                    )
                     .await
                 {
                     RepositoryResult::Found(response) => {
@@ -807,11 +822,12 @@ impl UpstreamClient {
         &self,
         repository: &RepositoryConfig,
         circuit: &str,
-        url: Url,
+        target: FetchTarget<'_>,
         extras: Option<&RequestExtras>,
         priority: RequestPriority,
         method: RequestMethod,
     ) -> RepositoryResult {
+        let FetchTarget { url, relative_path } = target;
         for attempt in 0..MAX_ATTEMPTS {
             let permit = self.scheduler.acquire(&repository.id, priority).await;
             let started = Instant::now();
@@ -836,10 +852,11 @@ impl UpstreamClient {
                         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
                     ) =>
                 {
-                    tracing::warn!(
-                        upstream = %circuit,
-                        status = %response.status(),
-                        "upstream rejected request"
+                    report(
+                        FailureKind::UpstreamAuth,
+                        &repository.id,
+                        relative_path,
+                        &format!("{} from {circuit}", response.status()),
                     );
                     return RepositoryResult::GatewayFailure {
                         breaker_failure: false,
@@ -849,14 +866,20 @@ impl UpstreamClient {
                     if attempt + 1 < MAX_ATTEMPTS {
                         tracing::debug!(upstream = %circuit, status = %response.status(), attempt = attempt + 1, "retryable upstream server error");
                     } else {
-                        tracing::warn!(upstream = %circuit, status = %response.status(), attempt = attempt + 1, "upstream server error after retries");
+                        report(
+                            FailureKind::UpstreamStatus,
+                            &repository.id,
+                            relative_path,
+                            &format!("{} after {} attempts", response.status(), attempt + 1),
+                        );
                     }
                 }
                 Ok(response) => {
-                    tracing::warn!(
-                        upstream = %circuit,
-                        status = %response.status(),
-                        "unexpected upstream response"
+                    report(
+                        FailureKind::UpstreamUnexpectedStatus,
+                        &repository.id,
+                        relative_path,
+                        &format!("{} from {circuit}", response.status()),
                     );
                     return RepositoryResult::GatewayFailure {
                         breaker_failure: false,
@@ -867,7 +890,12 @@ impl UpstreamClient {
                     if attempt + 1 < MAX_ATTEMPTS {
                         tracing::debug!(upstream = %circuit, attempt = attempt + 1, %error, "retryable upstream request failure");
                     } else {
-                        tracing::warn!(upstream = %circuit, attempt = attempt + 1, %error, "upstream request failed after retries");
+                        let kind = if error.contains("upstream redirect target is not configured") {
+                            FailureKind::RedirectBlocked
+                        } else {
+                            FailureKind::UpstreamUnreachable
+                        };
+                        report(kind, &repository.id, relative_path, &error);
                     }
                 }
             }

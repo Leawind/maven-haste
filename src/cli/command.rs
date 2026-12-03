@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::cli::Cli;
-use crate::config::Config;
+use crate::config::{ChecksumPolicy, Config};
 use crate::error::AppError;
 use crate::{cache, db, logging, reload, server, storage, upstream};
 use clap::Subcommand;
@@ -27,6 +27,17 @@ pub enum Command {
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
+    },
+
+    /// Summarize recent failures from the log files
+    Diagnose {
+        /// How far back to read; accepts durations such as 1h, 24h, or 7d
+        #[arg(long, value_name = "DURATION", default_value = "24h")]
+        since: String,
+
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -81,6 +92,14 @@ impl Command {
                     endpoint = %endpoint_url(bind, &loaded.config.server.base_path),
                     "Maven proxy is ready"
                 );
+                tracing::info!(
+                    target: crate::diagnostics::SUMMARY_TARGET,
+                    "{}",
+                    startup_report(
+                        &loaded.config,
+                        &endpoint_url(bind, &loaded.config.server.base_path),
+                    )
+                );
                 let reload_tracker = reload::ReloadTracker::default();
                 let reload = reload::spawn(
                     loaded.path.clone(),
@@ -91,6 +110,7 @@ impl Command {
                     reload_tracker.clone(),
                 );
                 let maintenance = tokio::spawn(run_maintenance(cache.clone()));
+                let summaries = tokio::spawn(crate::diagnostics::summarize_periodically());
                 let result = server::serve(
                     listener,
                     loaded.config.server.base_path,
@@ -99,13 +119,110 @@ impl Command {
                 )
                 .await;
                 maintenance.abort();
+                summaries.abort();
                 reload.abort();
+                crate::diagnostics::summarize_on_shutdown();
                 result
             }
             Command::Cache { command } => command.execute(cli).await,
             Command::Config { command } => command.execute(cli).await,
+            Command::Diagnose { since, json } => {
+                let loaded = Config::load(cli)?;
+                if !loaded.config.logging.enabled {
+                    return Err(AppError::Runtime(format!(
+                        "file logging is disabled in {}; enable [logging] to collect what diagnose reads",
+                        loaded.path.display()
+                    )));
+                }
+                let window = humantime::parse_duration(since).map_err(|error| {
+                    AppError::Runtime(format!("invalid --since duration {since:?}: {error}"))
+                })?;
+                let report = crate::diagnose::collect(
+                    loaded.config.logging.directory(),
+                    window,
+                    &loaded.config.server.base_path,
+                )?;
+                if *json {
+                    let rendered = serde_json::to_string_pretty(&report).map_err(|error| {
+                        AppError::Runtime(format!("failed to render the report: {error}"))
+                    })?;
+                    println!("{rendered}");
+                } else {
+                    print!("{}", report.render());
+                }
+                Ok(())
+            }
         }
     }
+}
+
+/// One block describing what is running and how it is configured, so an
+/// operator does not have to open the configuration file to notice the
+/// settings that matter for the next incident.
+fn startup_report(config: &Config, endpoint: &str) -> String {
+    let proxy = if config.upstream.proxy.is_empty() {
+        "direct".to_owned()
+    } else {
+        config
+            .upstream
+            .proxy
+            .iter()
+            .map(crate::config::redact_url)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let cache = match config.cache.max_size {
+        Some(max_size) => format!("limit {}", crate::logging::human_bytes(max_size)),
+        None => "unlimited".to_owned(),
+    };
+    let logs = if config.logging.enabled {
+        format!("logs {}", config.logging.directory().display())
+    } else {
+        "file logging disabled".to_owned()
+    };
+    let mut report = format!(
+        "maven-haste {} on {endpoint}\nstorage {} · {} repositories · cache {cache} · proxy {proxy} · offline {}\n{logs} · summaries every {} · request lines hidden unless -v",
+        env!("CARGO_PKG_VERSION"),
+        config.storage.root.display(),
+        config.repositories.len(),
+        config.upstream.offline,
+        humantime::format_duration(crate::diagnostics::SUMMARY_INTERVAL),
+    );
+    let attention = attention_items(config);
+    if !attention.is_empty() {
+        report.push_str("\nattention: ");
+        report.push_str(&attention.join("; "));
+    }
+    report
+}
+
+/// Settings that differ from the defaults in a way an operator should notice
+/// before the next incident.
+fn attention_items(config: &Config) -> Vec<String> {
+    let mut items = Vec::new();
+    for repository in &config.repositories {
+        if !repository.rules.is_empty() && repository.rules.iter().all(|rule| rule.starts_with('!'))
+        {
+            items.push(format!(
+                "`{}` serves no paths and only registers its origin",
+                repository.id
+            ));
+        }
+        if repository.checksum_policy != ChecksumPolicy::Fail {
+            items.push(format!(
+                "`{}` uses checksum_policy = {}",
+                repository.id,
+                repository.checksum_policy.as_str()
+            ));
+        }
+        if !repository.cache_writes {
+            items.push(format!("`{}` does not write to the cache", repository.id));
+        }
+    }
+    if config.upstream.offline {
+        items.push("offline mode: only cached artifacts are served".to_owned());
+    }
+    items
 }
 
 /// Client-facing URL of the Maven endpoint. An unspecified bind address is
@@ -160,6 +277,62 @@ mod tests {
 
         let bind = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8080);
         assert_eq!(endpoint_url(bind, "/maven"), "http://[::1]:8080/maven");
+    }
+
+    fn parse(toml: &str) -> Config {
+        toml::from_str(toml).expect("test configuration parses")
+    }
+
+    const PLAIN: &str = r#"
+[storage]
+root = '/tmp/maven-haste-test'
+
+[[repositories]]
+id = 'central'
+url = 'https://repo1.maven.org/maven2/'
+"#;
+
+    #[test]
+    fn a_plain_configuration_needs_no_attention() {
+        let config = parse(PLAIN);
+        assert!(attention_items(&config).is_empty());
+        let report = startup_report(&config, "http://127.0.0.1:8080/maven");
+        assert!(
+            report.contains("on http://127.0.0.1:8080/maven"),
+            "{report}"
+        );
+        assert!(report.contains("1 repositories"), "{report}");
+        assert!(report.contains("proxy direct"), "{report}");
+        assert!(!report.contains("attention"), "{report}");
+    }
+
+    #[test]
+    fn calls_out_settings_that_change_behavior() {
+        let config = parse(
+            r#"
+[storage]
+root = '/tmp/maven-haste-test'
+
+[upstream]
+offline = true
+
+[[repositories]]
+id = 'origin'
+url = 'https://cdn.example/'
+rules = ['!**']
+
+[[repositories]]
+id = 'lenient'
+url = 'https://lenient.example/'
+checksum_policy = 'warn'
+cache_writes = false
+"#,
+        );
+        let joined = attention_items(&config).join("; ");
+        assert!(joined.contains("serves no paths"), "{joined}");
+        assert!(joined.contains("uses checksum_policy = warn"), "{joined}");
+        assert!(joined.contains("does not write to the cache"), "{joined}");
+        assert!(joined.contains("offline mode"), "{joined}");
     }
 
     #[test]

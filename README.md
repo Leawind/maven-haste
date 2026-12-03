@@ -74,6 +74,12 @@ maven-haste cache repair
 
 `cache verify` exits with an error when it finds issues, listing each one. `cache warm` reads one Maven relative path per line, ignoring blank lines and lines starting with `#`, and exits with an error if any entry cannot be fetched. `cache repair` quarantines a corrupt SQLite database and creates a fresh one; existing content objects stay on disk and are fetched again as needed.
 
+Summarize recent failures from the log files at any time, with or without the service running; the [Logging](#logging) section shows the report.
+
+```bash
+maven-haste diagnose --since 24h
+```
+
 > [!WARNING]
 >
 > The Maven endpoint does not authenticate clients. Keep the default loopback bind address, or place the service behind a reverse proxy or firewall that restricts access. Do not expose a cache of private artifacts to untrusted networks.
@@ -218,13 +224,40 @@ Use `RUST_LOG` to adjust log levels, e.g.:
 RUST_LOG=maven_haste=debug maven-haste run -c ./maven-haste.toml
 ```
 
-`--verbose` also enables debug logging; if both are set, the environment variable takes precedence.
+`--verbose` also enables debug logging and shows one line per request; if both are set, the environment variable takes precedence.
 
-Each request is logged at info level with the cache status, HTTP status, method, duration, and transferred size in fixed columns, followed by the request path and the serving upstream. Startup prints the endpoint URL to give the build tool, and a configuration reload names the sections it applied.
+The console reports the state of the service rather than every request. Start-up prints the endpoint, the storage root, the repository count, the proxy, and the settings that differ from the defaults: repositories that serve no paths and only register their origin, checksum policies other than `fail`, repositories that do not write to the cache, and offline mode. When a request fails for a reason worth reporting, the console prints the kind of failure, the repository, the artifact path, the details, and what to change; the same failure is counted instead of printed again for the next five minutes. Every five minutes the console summarizes the requests served, the cache hit rate, the server errors, and the failures still occurring.
+
+Each request is recorded in the log file with the cache status, HTTP status, method, duration, and transferred size in fixed columns, followed by the request path and the serving upstream. Startup prints the endpoint URL to give the build tool, and a configuration reload names the sections it applied.
+
+Failures are recorded with a stable kind, such as `checksum-mismatch` or `redirect-blocked`, together with the repository, the artifact path, and the details, so they can be aggregated afterwards.
+
+To see what went wrong without stopping the service or reading the log files line by line:
+
+```bash
+maven-haste diagnose
+maven-haste diagnose --since 1h
+maven-haste diagnose --since 7d --json
+```
+
+`diagnose` reads the log files of the requested window, one day by default, groups the failures by kind and repository, and reports when each first and last appeared, an example path, and what to change. It also lists the paths that answered with a server error.
+
+```
+directory /var/lib/maven-haste/repository/.maven-haste/logs
+since 2026-12-03 00:53 · 22 log files · 3166 requests · 96.4% cache hits · 9x5xx
+
+problems
+  checksum-mismatch internal 20x  2026-12-02 20:55 -> 21:33
+    example  org/example/demo/1.0/demo-1.0.pom
+    fix      the repository publishes a stale checksum; set checksum_policy = "warn" for it, or fix the checksums upstream
+
+top 5xx
+  502  9x  maven/modrinth/luau/0.2.0/luau-0.2.0.jar
+```
 
 File logging is disabled by default. Configure `[logging]` with `enabled = true` to enable. The default directory is `<root>/.maven-haste/logs`.
 
-`logging.filter` uses the [`tracing-subscriber` EnvFilter directive syntax][env-filter-directives]. Proxy URLs in logs have their credentials redacted.
+`logging.filter` uses the [`tracing-subscriber` EnvFilter directive syntax][env-filter-directives]. Proxy URLs in logs have their credentials redacted. `diagnose` reports what the filter kept; the default filter keeps everything the report needs.
 
 ## Compatibility Projects
 

@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0]
+
+### Added
+
+- `maven-haste diagnose` summarizes the recent log files without stopping the service: failures are grouped by kind and repository with the first and last occurrence, an example artifact path, and a suggested fix, and the paths that answered with a server error are listed. `--since` picks the window (one day by default) and `--json` prints the report as JSON.
+- The console prints a start-up summary of the active configuration: endpoint, storage root, repository count, proxy, and the settings that differ from the defaults, such as repositories that only register their origin, checksum policies other than `fail`, repositories that do not write to the cache, and offline mode.
+- A failure that deserves attention prints the kind of failure, the repository, the artifact path, the details, and what to change. The same failure is counted instead of printed again for the next five minutes, and every five minutes a summary reports the requests served, the cache hit rate, the server errors, and the failures still occurring.
+- Log files record every failure with a stable kind, the repository, the artifact path, and the details, so the reason for a failing artifact outlives the request that ran into it.
+
+### Changed
+
+- The console no longer prints one line per request; `--verbose` shows them again. Log files still record every request with the same fields.
+
 ## [0.3.3]
 
 ### Added

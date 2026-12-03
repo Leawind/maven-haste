@@ -775,6 +775,17 @@ pub enum ChecksumPolicy {
     Ignore,
 }
 
+impl ChecksumPolicy {
+    /// The identifier used in configuration files and reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fail => "fail",
+            Self::Warn => "warn",
+            Self::Ignore => "ignore",
+        }
+    }
+}
+
 /// One upstream Maven repository; at least one entry is required.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct RepositoryConfig {

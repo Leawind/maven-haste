@@ -513,6 +513,7 @@ fn finish_access(state: &Arc<Mutex<AccessState>>, completion: &'static str) {
     if completion != "complete" {
         INTERRUPTED_REQUESTS.fetch_add(1, Ordering::Relaxed);
     }
+    crate::diagnostics::record_request(state.status, &state.cache);
     let elapsed = state.started.elapsed();
     crate::metrics::RESPONSE_DURATION.observe(elapsed);
     // Access events carry structured fields only: the console formatter builds

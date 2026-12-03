@@ -3,6 +3,8 @@ pub mod circuit;
 pub mod cli;
 pub mod config;
 pub mod db;
+pub mod diagnose;
+pub mod diagnostics;
 pub mod error;
 pub mod logging;
 pub mod metrics;

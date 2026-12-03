@@ -16,6 +16,7 @@ use crate::cache::types::{
 };
 use crate::config::ChecksumPolicy;
 use crate::db::ArtifactRecord;
+use crate::diagnostics::{FailureKind, report};
 use crate::request_path::{CachePolicy, MavenPath};
 use crate::upstream::{
     FetchResult, RequestPriority, UpstreamClient, UpstreamOrigin, UpstreamResponse,
@@ -268,11 +269,11 @@ impl crate::cache::CacheManager {
                             upstream_failure = true;
                             upstream.record_body_failure(&origin.circuit);
                             excluded.insert(origin.repository.clone());
-                            tracing::warn!(
-                                path = request.relative(),
-                                upstream = %origin.repository,
-                                %error,
-                                "discarding failed upstream download"
+                            report(
+                                FailureKind::DownloadInterrupted,
+                                &origin.repository,
+                                request.relative(),
+                                &error.to_string(),
                             );
                             continue;
                         }
@@ -608,11 +609,11 @@ impl crate::cache::CacheManager {
             if attempt == attempts {
                 let reason = issues.join("; ");
                 if policy == ChecksumPolicy::Warn {
-                    tracing::warn!(
-                        upstream = %repository,
-                        path = request.relative(),
-                        issue = %reason,
-                        "serving content despite an upstream checksum mismatch"
+                    report(
+                        FailureKind::ChecksumMismatch,
+                        repository,
+                        request.relative(),
+                        &format!("served anyway: {reason}"),
                     );
                     cleanup_downloads(&rejected).await;
                     return Ok(candidate);
@@ -622,13 +623,20 @@ impl crate::cache::CacheManager {
                     .map(|download| download.sha256.as_str())
                     .collect::<Vec<_>>();
                 hashes.push(candidate.sha256.as_str());
-                tracing::warn!(
+                // The audit event carries the mismatch itself; the discarded
+                // downloads stay available for a closer look at debug level.
+                tracing::debug!(
                     upstream = %repository,
                     path = request.relative(),
                     attempts = attempt,
                     hashes = %hashes.join(", "),
-                    issue = %reason,
-                    "upstream content remained unstable"
+                    "discarding unverified downloads"
+                );
+                report(
+                    FailureKind::ChecksumMismatch,
+                    repository,
+                    request.relative(),
+                    &reason,
                 );
                 rejected.push(candidate);
                 cleanup_downloads(&rejected).await;
@@ -649,11 +657,11 @@ impl crate::cache::CacheManager {
             };
             let Some(retry) = retry else {
                 let reason = issues.join("; ");
-                tracing::warn!(
-                    upstream = %repository,
-                    path = request.relative(),
-                    issue = %reason,
-                    "checksum mismatch and retry failed"
+                report(
+                    FailureKind::ChecksumMismatch,
+                    repository,
+                    request.relative(),
+                    &reason,
                 );
                 cleanup_downloads(&rejected).await;
                 return Err(BundleError::Unstable(reason));

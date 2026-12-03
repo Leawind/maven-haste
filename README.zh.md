@@ -74,6 +74,12 @@ maven-haste cache repair
 
 `cache verify` 发现问题时会逐条列出并以错误码退出。`cache warm` 的清单每行一个 Maven 相对路径，空行和以 `#` 开头的行会被忽略；任一条目获取失败时命令返回错误。`cache repair` 会把损坏的 SQLite 数据库隔离保存并新建数据库；已有内容对象仍保留在磁盘上，需要时重新获取。
 
+服务运行与否都可以随时汇总最近的故障，报告格式见[日志](#日志)。
+
+```bash
+maven-haste diagnose --since 24h
+```
+
 > [!WARNING]
 >
 > Maven endpoint 不认证客户端。请保持默认的回环监听地址，或将服务放在限制访问的反向代理或防火墙之后。不要把私有产物的缓存暴露到不可信网络。
@@ -217,13 +223,40 @@ Maven endpoint 支持 `GET`、`HEAD`、单段字节范围、客户端条件验�
 RUST_LOG=maven_haste=debug maven-haste run -c ./maven-haste.toml
 ```
 
-也可以使用 `--verbose` 快速启用调试日志；若同时设置 `RUST_LOG`，环境变量优先。
+也可以使用 `--verbose` 快速启用调试日志，并逐条显示每个请求；若同时设置 `RUST_LOG`，环境变量优先。
 
-每个请求都会以 info 级别记录一行：固定列宽缓存状态、HTTP 状态码、方法、耗时和传输字节数，随后是请求路径和实际服务的上游。启动时打印可直接填入构建工具的端点 URL；配置热重载会说明应用了哪些配置段。
+控制台报告服务状态，而不是每一个请求。启动时给出端点、存储根目录、仓库数量、代理，以及与默认值不同的设置：只登记来源而不服务任何路径的仓库、非 `fail` 的校验和策略、不写入缓存的仓库，以及离线模式。请求因值得关注的原因失败时，控制台打印故障类别、仓库、构件路径、细节和处理建议；同类故障在此后五分钟内只计数，不再重复打印。每五分钟汇总一次已服务的请求数、缓存命中率、服务端错误数，以及仍在发生的故障。
+
+每个请求都会写入日志文件：固定列宽缓存状态、HTTP 状态码、方法、耗时和传输字节数，随后是请求路径和实际服务的上游。启动时打印可直接填入构建工具的端点 URL；配置热重载会说明应用了哪些配置段。
+
+故障会以固定的类别（如 `checksum-mismatch`、`redirect-blocked`）连同仓库、构件路径和细节写入日志，便于事后汇总。
+
+不停机也不必逐行翻日志，就能看清最近出了什么问题：
+
+```bash
+maven-haste diagnose
+maven-haste diagnose --since 1h
+maven-haste diagnose --since 7d --json
+```
+
+`diagnose` 读取指定时间范围（默认一天）的日志文件，按类别和仓库归并故障，给出每次故障首次与末次出现的时间、示例路径和处理建议，并列出返回服务端错误的路径。
+
+```
+directory /var/lib/maven-haste/repository/.maven-haste/logs
+since 2026-12-03 00:53 · 22 log files · 3166 requests · 96.4% cache hits · 9x5xx
+
+problems
+  checksum-mismatch internal 20x  2026-12-02 20:55 -> 21:33
+    example  org/example/demo/1.0/demo-1.0.pom
+    fix      the repository publishes a stale checksum; set checksum_policy = "warn" for it, or fix the checksums upstream
+
+top 5xx
+  502  9x  maven/modrinth/luau/0.2.0/luau-0.2.0.jar
+```
 
 文件日志默认关闭。在 `[logging]` 中设置 `enabled = true` 开启；默认目录为 `<root>/.maven-haste/logs`。
 
-`logging.filter` 使用 [`tracing-subscriber` EnvFilter 指令语法][env-filter-directives]。日志中的代理 URL 会隐藏凭据。
+`logging.filter` 使用 [`tracing-subscriber` EnvFilter 指令语法][env-filter-directives]。日志中的代理 URL 会隐藏凭据。`diagnose` 只汇总过滤器保留下来的内容，默认过滤器保留报告所需的全部事件。
 
 ## 兼容性项目
 
