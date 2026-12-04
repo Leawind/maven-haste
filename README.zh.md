@@ -172,14 +172,19 @@ headers = { "X-Api-Key" = "${MAVEN_HASTE_API_KEY}" }
 
 ## 接入构建工具
 
-Maven Haste 不修改构建工具或项目文件。请复制并按自己的环境修改相应示例：
+Maven Haste 不修改构建工具或项目文件。命令行会生成接入文件，端点已经按当前配置填好：
 
-- [Gradle init script](config-examples/gradle.init.gradle)，覆盖插件管理、buildscript 依赖和项目依赖。
-- [Maven settings](config-examples/maven-settings.xml)，将外部仓库镜像到 Maven Haste。
-- [Minecraft 上游配置](config-examples/minecraft.toml)，为常用加载器仓库提供路径路由。
+```bash
+maven-haste config client gradle            # 打印 Gradle init 脚本
+maven-haste config client gradle --install  # 写入 ~/.gradle/init.d/maven-haste.gradle
+maven-haste config client maven --install   # 写入 ~/.m2/settings.xml
+```
 
-Gradle 示例会把 Maven Haste 添加到项目声明的仓库之前，并保留原有仓库作为 fallback。项目可以实施自己的仓库策略，
-因此应先检查和调整脚本，再将其安装为全局配置。
+`--url` 用于指向另一个地址，客户端机器上通常需要它。命令不会覆盖已有文件：`--install` 遇到已存在的路径会直接报错，此时可以打印出来自行重定向或合并。
+
+两种接入文件都会把 Maven Haste 排在项目声明的仓库之前，原有仓库仍然保留作为 fallback。项目可以实施自己的仓库策略，因此在全局安装前应先检查生成的文件；`settings.gradle` 里的仓库声明可能优先于 init 脚本。
+
+服务端配置 [Minecraft 上游配置](config-examples/minecraft.toml) 后，常用加载器仓库的坐标会路由到各自的上游。
 
 ## 细节
 

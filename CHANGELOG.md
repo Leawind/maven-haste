@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `maven-haste config client gradle` and `maven-haste config client maven` print the client-side hook with the endpoint the loaded configuration serves, so no example file has to be copied out of the source tree. `--install` writes it to the Gradle init directory or to `~/.m2/settings.xml` and refuses to overwrite an existing file, and `--url` points the hook at another address.
+
 ### Fixed
 
 - The start-up summary reports only repositories that really serve no paths, such as one whose rules exclude everything, as origin-only. A repository whose rules exclude a single namespace keeps answering every other path and is no longer described that way.

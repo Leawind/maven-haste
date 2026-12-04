@@ -1,5 +1,6 @@
-// Copy this file to a Gradle init-script location or pass it with --init-script.
-// Edit this value when Maven Haste listens on another address or base path.
+// Gradle init script that routes dependency resolution through Maven Haste.
+// Pass it with --init-script, or place it in the Gradle init.d directory.
+// Adjust mavenHasteUrl when Maven Haste listens on another address or base path.
 def mavenHasteUrl = 'http://127.0.0.1:8080/maven'
 
 beforeSettings { settings ->

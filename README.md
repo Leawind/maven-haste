@@ -172,15 +172,19 @@ Set `[upstream].proxy` to route every request through one or more HTTP proxies; 
 
 ## Build Tool Integration
 
-Maven Haste does not modify build-tool or project files. Copy and edit the relevant example for your environment:
+Maven Haste does not modify build-tool or project files. The command line writes the hook for you, already pointed at the endpoint the loaded configuration serves:
 
-- [Gradle init script](config-examples/gradle.init.gradle), covering plugin management, buildscript dependencies, and
-  project dependencies.
-- [Maven settings](config-examples/maven-settings.xml), mirroring external repositories through Maven Haste.
-- [Minecraft upstream configuration](config-examples/minecraft.toml), with path routing for common loader repositories.
+```bash
+maven-haste config client gradle            # print the Gradle init script
+maven-haste config client gradle --install  # write ~/.gradle/init.d/maven-haste.gradle
+maven-haste config client maven --install   # write ~/.m2/settings.xml
+```
 
-The Gradle example adds Maven Haste before repositories declared by the build. Existing repositories remain available as
-fallbacks. A build may enforce its own repository policy, so inspect and adapt the script before installing it globally.
+`--url` points the hook at another address, which is what a client machine needs. Nothing is overwritten: `--install` refuses a path that already exists, and the printed form can be redirected or merged by hand instead.
+
+Both hooks list Maven Haste before the repositories a build declares, so those remain available as fallbacks. A build may enforce its own repository policy, so check the generated file before installing it globally. Repository declarations in `settings.gradle` can take precedence over an init script.
+
+A server configured with [Minecraft upstream configuration](config-examples/minecraft.toml) routes the common loader repositories to their real upstreams.
 
 ## Details
 
