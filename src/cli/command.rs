@@ -201,7 +201,13 @@ fn startup_report(config: &Config, endpoint: &str) -> String {
 fn attention_items(config: &Config) -> Vec<String> {
     let mut items = Vec::new();
     for repository in &config.repositories {
-        if !repository.rules.is_empty() && repository.rules.iter().all(|rule| rule.starts_with('!'))
+        // A leading `!**` excludes every path, so the repository only
+        // registers its origin; rules that exclude one namespace still leave
+        // the rest of the path space to that repository.
+        if repository
+            .rules
+            .first()
+            .is_some_and(|rule| rule.trim() == "!**")
         {
             items.push(format!(
                 "`{}` serves no paths and only registers its origin",
@@ -326,6 +332,11 @@ id = 'lenient'
 url = 'https://lenient.example/'
 checksum_policy = 'warn'
 cache_writes = false
+
+[[repositories]]
+id = 'narrow'
+url = 'https://narrow.example/'
+rules = ['!only/this/**']
 "#,
         );
         let joined = attention_items(&config).join("; ");
@@ -333,6 +344,10 @@ cache_writes = false
         assert!(joined.contains("uses checksum_policy = warn"), "{joined}");
         assert!(joined.contains("does not write to the cache"), "{joined}");
         assert!(joined.contains("offline mode"), "{joined}");
+        assert!(
+            !joined.contains("narrow"),
+            "a rule that excludes one namespace still serves the rest: {joined}"
+        );
     }
 
     #[test]

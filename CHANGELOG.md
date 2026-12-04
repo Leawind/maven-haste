@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- The start-up summary reports only repositories that really serve no paths, such as one whose rules exclude everything, as origin-only. A repository whose rules exclude a single namespace keeps answering every other path and is no longer described that way.
+
 ## [0.3.4]
 
 ### Added
