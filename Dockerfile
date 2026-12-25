@@ -5,6 +5,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY migrations ./migrations
 COPY sql ./sql
 COPY src ./src
+COPY config-examples ./config-examples
 
 RUN cargo build --release --locked
 

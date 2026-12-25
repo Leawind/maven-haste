@@ -7,7 +7,6 @@ run
 docs-dev
 test-projects
 tests
-config-examples
 maven-haste.toml
 maven-haste.schema.json
 README.md
