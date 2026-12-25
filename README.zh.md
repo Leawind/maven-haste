@@ -37,17 +37,17 @@ maven-haste 以单个命令行工具的形式发布。
       ghcr.io/leawind/maven-haste
   ```
 
-  镜像期望在挂载的 `/etc/maven-haste` 目录中放置 `maven-haste.toml`（或 `.json`/`.yaml`/`.yml`），缓存产物保存在 `/var/lib/maven-haste` 下；请在配置中将 `[storage].root` 指向该目录。镜像提供 `linux/amd64` 与 `linux/arm64` 版本，以非特权用户运行，并通过 HTTP 报告容器健康状态。容器内需设置 `[server].bind = "0.0.0.0:8080"`，否则映射出的端口不可访问；内置健康检查使用 8080 端口。发布压缩包同时提供 SHA-256 校验文件。
+  镜像期望在挂载的 `/etc/maven-haste` 目录中放置 `maven-haste.toml`（或 `.json`/`.jsonc`/`.yaml`/`.yml`），缓存产物保存在 `/var/lib/maven-haste` 下；请在配置中将 `[storage].root` 指向该目录。镜像提供 `linux/amd64` 与 `linux/arm64` 版本，以非特权用户运行，并通过 HTTP 报告容器健康状态。容器内需设置 `[server].bind = "0.0.0.0:8080"`，否则映射出的端口不可访问；内置健康检查使用 8080 端口。发布压缩包同时提供 SHA-256 校验文件。
 
 ## 跑起来
 
 在当前工作目录生成配置模板（不会覆盖已有文件）
 
 ```bash
-maven-haste config init [--format json|yaml|toml] [PATH]
+maven-haste config init [--format json|jsonc|yaml|toml] [PATH]
 ```
 
-使用当前工作目录下的配置启动；`maven-haste.json`、`maven-haste.toml`、`maven-haste.yaml`、`maven-haste.yml` 会被自动发现
+使用当前工作目录下的配置启动；`maven-haste.json`、`maven-haste.jsonc`、`maven-haste.toml`、`maven-haste.yaml`、`maven-haste.yml` 会被自动发现
 
 ```bash
 maven-haste run
@@ -90,7 +90,7 @@ maven-haste diagnose --since 24h
 
 > [!TIP]
 >
-> 运行 `maven-haste config init [PATH]` 生成只含必需键的最小配置；语言（TOML/YAML/JSON）随 `PATH` 的扩展名决定，默认生成 YAML（`./maven-haste.yaml`），也可以用 `--format json|yaml|toml` 显式指定。各配置项的字段说明见下方列出的 JSON Schema。
+> 运行 `maven-haste config init [PATH]` 生成只含必需键的最小配置；语言（TOML/YAML/JSON/JSONC）随 `PATH` 的扩展名决定，默认生成 YAML（`./maven-haste.yaml`），也可以用 `--format json|jsonc|yaml|toml` 显式指定。各配置项的字段说明见下方列出的 JSON Schema。
 
 推荐步骤：
 
@@ -100,7 +100,7 @@ maven-haste diagnose --since 24h
 4. 按网络环境调整缓存 TTL、上游超时、并发和熔断参数。
 5. 用 `maven-haste config check -c <配置文件>` 验证配置、存储目录和数据库，再启动服务。
 
-程序未指定 `-c/--config` 时，会依次查找当前目录和系统用户配置目录中的 `maven-haste.json`、`maven-haste.toml`、`maven-haste.yaml`、`maven-haste.yml`。同一目录下存在多个配置，或两个目录中存在不同格式的配置时，程序会报错并要求用 `--config` 明确指定，而不是自行选择；两个目录中可以存在相同格式的配置，此时优先使用当前目录。解析器由文件扩展名决定（`json`、`yaml`、`yml`、`toml`）；无法识别或缺失的扩展名会直接报错，不再回退为 TOML。启动时可以用全局参数临时覆盖监听地址或启用调试日志；长期配置应写入配置文件。
+程序未指定 `-c/--config` 时，会依次查找当前目录和系统用户配置目录中的 `maven-haste.json`、`maven-haste.jsonc`、`maven-haste.toml`、`maven-haste.yaml`、`maven-haste.yml`。同一目录下存在多个配置，或两个目录中存在不同格式的配置时，程序会报错并要求用 `--config` 明确指定，而不是自行选择；两个目录中可以存在相同格式的配置，此时优先使用当前目录。解析器由文件扩展名决定（`json`、`jsonc`、`yaml`、`yml`、`toml`）；无法识别或缺失的扩展名会直接报错，不再回退为 TOML。JSONC 在 JSON 的基础上额外接受 `//`、`/* */` 注释和尾随逗号。启动时可以用全局参数临时覆盖监听地址或启用调试日志；长期配置应写入配置文件。
 
 ### 热重载
 
@@ -129,7 +129,7 @@ URL 指向当前发布版本的 tag 而非 `main`，因此按发行版保持有�
 
 在配置文件中写入引用：
 
-- JSON：顶层 `"$schema": "<引用>"`
+- JSON 与 JSONC：顶层 `"$schema": "<引用>"`
 - YAML：顶层 `$schema: <引用>`，或首行 `# yaml-language-server: $schema=<引用>`
 - TOML：顶层 `"$schema" = "<引用>"`；TOML 语法要求带引号，Even Better TOML 插件识别该键
 

@@ -287,6 +287,19 @@ repositories:
       url: https://repo.example/
 "#;
 
+    const BASELINE_JSON: &str = r#"{
+    "storage": { "root": "repository" },
+    "repositories": [{ "id": "central", "url": "https://repo.example/" }]
+}
+"#;
+
+    const BASELINE_JSONC: &str = r#"{
+    // The cache lives next to this file.
+    "storage": { "root": "repository" },
+    "repositories": [{ "id": "central", "url": "https://repo.example/" },],
+}
+"#;
+
     async fn build_cache(config: &Config) -> CacheManager {
         crate::storage::prepare(&config.storage).await.unwrap();
         let database = Database::open(config.storage.db_path()).await.unwrap();
@@ -363,6 +376,45 @@ offline = true
 id = 'central'
 url = 'https://repo.example/'
 cache_writes = false
+"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reloads_json_settings() {
+        assert_reload(
+            ConfigFormat::Json,
+            BASELINE_JSON,
+            r#"{
+    "storage": { "root": "repository" },
+    "cache": { "metadata_ttl": "2s" },
+    "upstream": { "offline": true },
+    "repositories": [{ "id": "central", "url": "https://repo.example/", "cache_writes": false }]
+}
+"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reloads_jsonc_settings() {
+        assert_reload(
+            ConfigFormat::Jsonc,
+            BASELINE_JSONC,
+            r#"{
+    // Comments work while reloading too.
+    "storage": { "root": "repository" },
+    "cache": { "metadata_ttl": "2s", },
+    "upstream": { "offline": true },
+    "repositories": [
+        {
+            "id": "central",
+            "url": "https://repo.example/",
+            "cache_writes": false,
+        },
+    ],
+}
 "#,
         )
         .await;

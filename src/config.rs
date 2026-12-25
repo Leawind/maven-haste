@@ -16,6 +16,7 @@ use crate::error::ConfigError;
 /// Configuration file names probed per directory, one for each supported format.
 const CONFIG_FILE_NAMES: &[&str] = &[
     "maven-haste.json",
+    "maven-haste.jsonc",
     "maven-haste.toml",
     "maven-haste.yaml",
     "maven-haste.yml",
@@ -27,6 +28,7 @@ pub enum ConfigFormat {
     Toml,
     Yaml,
     Json,
+    Jsonc,
 }
 
 impl ConfigFormat {
@@ -36,6 +38,7 @@ impl ConfigFormat {
             ConfigFormat::Toml => "toml",
             ConfigFormat::Yaml => "yaml",
             ConfigFormat::Json => "json",
+            ConfigFormat::Jsonc => "jsonc",
         }
     }
 
@@ -45,12 +48,13 @@ impl ConfigFormat {
             ConfigFormat::Toml => "maven-haste.toml",
             ConfigFormat::Yaml => "maven-haste.yaml",
             ConfigFormat::Json => "maven-haste.json",
+            ConfigFormat::Jsonc => "maven-haste.jsonc",
         }
     }
 }
 
 /// Supported file extensions, listed in errors when a path cannot be matched.
-const SUPPORTED_EXTENSIONS: &str = "json, yaml, yml, toml";
+const SUPPORTED_EXTENSIONS: &str = "json, jsonc, yaml, yml, toml";
 
 /// Selects the configuration format from the path's file extension; an
 /// unsupported or missing extension is an error instead of a fallback.
@@ -66,6 +70,7 @@ pub fn format_for_path(path: &Path) -> Result<ConfigFormat, ConfigError> {
         })?;
     match extension {
         "json" => Ok(ConfigFormat::Json),
+        "jsonc" => Ok(ConfigFormat::Jsonc),
         "yaml" | "yml" => Ok(ConfigFormat::Yaml),
         "toml" => Ok(ConfigFormat::Toml),
         _ => Err(ConfigError::new(format!(
@@ -128,6 +133,9 @@ pub fn example_config(format: ConfigFormat) -> String {
             serde_yaml_ng::to_string(&example).expect("a static example serializes to YAML")
         }
         ConfigFormat::Json => {
+            serde_json::to_string_pretty(&example).expect("a static example serializes to JSON")
+        }
+        ConfigFormat::Jsonc => {
             serde_json::to_string_pretty(&example).expect("a static example serializes to JSON")
         }
     };
@@ -249,12 +257,30 @@ fn parse_config(source: &str, path: &Path) -> Result<Config, ConfigError> {
         ConfigFormat::Json => {
             serde_json::from_str(source).map_err(|error| parse_error(&error.to_string()))
         }
+        ConfigFormat::Jsonc => jsonc_parser::parse_to_serde_value(source, &jsonc_parse_options())
+            .map_err(|error| parse_error(&error.to_string())),
         ConfigFormat::Yaml => {
             serde_yaml_ng::from_str(source).map_err(|error| parse_error(&error.to_string()))
         }
         ConfigFormat::Toml => {
             toml::from_str(source).map_err(|error| parse_error(&error.to_string()))
         }
+    }
+}
+
+/// JSON with comments and trailing commas, and none of the other extensions
+/// the parser accepts by default such as unquoted keys or single quotes.
+fn jsonc_parse_options() -> jsonc_parser::ParseOptions {
+    jsonc_parser::ParseOptions {
+        allow_loose_object_property_names: false,
+        allow_missing_commas: false,
+        allow_single_quoted_strings: false,
+        allow_hexadecimal_numbers: false,
+        allow_unary_plus_numbers: false,
+        allow_bare_decimal_point_numbers: false,
+        allow_non_finite_numbers: false,
+        allow_extended_string_escapes: false,
+        ..jsonc_parser::ParseOptions::default()
     }
 }
 
@@ -467,6 +493,9 @@ fn resolve_schema_reference<'a>(
 fn document_value(source: &str, format: ConfigFormat) -> Option<serde_json::Value> {
     match format {
         ConfigFormat::Json => serde_json::from_str(source).ok(),
+        ConfigFormat::Jsonc => {
+            jsonc_parser::parse_to_serde_value(source, &jsonc_parse_options()).ok()
+        }
         ConfigFormat::Yaml => serde_yaml_ng::from_str::<serde_yaml_ng::Value>(source)
             .ok()
             .and_then(|value| serde_json::to_value(value).ok()),
@@ -1544,6 +1573,49 @@ mod tests {
     }
 
     #[test]
+    fn loads_a_jsonc_configuration_with_comments_and_trailing_commas() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("maven-haste.jsonc");
+        fs::write(
+            &path,
+            r#"{
+  // The cache lives next to this file.
+  "storage": {"root": "repository",},
+  /* A list of upstream repositories follows. */
+  "repositories": [{"id": "central", "url": "https://repo.example/maven2",},],
+}"#,
+        )
+        .unwrap();
+
+        let loaded = Config::load(&cli(&path)).unwrap();
+        assert_eq!(
+            loaded.config.storage.root,
+            config_directory(&directory).join("repository")
+        );
+        assert_eq!(
+            loaded.config.repositories[0].urls()[0].as_str(),
+            "https://repo.example/maven2/"
+        );
+    }
+
+    #[test]
+    fn jsonc_accepts_only_comments_and_trailing_commas_beyond_json() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("maven-haste.jsonc");
+        fs::write(
+            &path,
+            "{'storage': {'root': 'repository'}, 'repositories': []}",
+        )
+        .unwrap();
+
+        let error = Config::load(&cli(&path)).unwrap_err();
+        assert!(
+            error.to_string().contains("failed to parse configuration"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
     fn loads_a_yaml_configuration() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("maven-haste.yaml");
@@ -1582,7 +1654,7 @@ mod tests {
             "unexpected error: {error}"
         );
         assert!(
-            error.to_string().contains("json, yaml, yml, toml"),
+            error.to_string().contains("json, jsonc, yaml, yml, toml"),
             "unexpected error: {error}"
         );
     }
@@ -1610,6 +1682,10 @@ mod tests {
         assert_eq!(
             format_for_path(Path::new("maven-haste.json")).unwrap(),
             ConfigFormat::Json
+        );
+        assert_eq!(
+            format_for_path(Path::new("maven-haste.jsonc")).unwrap(),
+            ConfigFormat::Jsonc
         );
         assert_eq!(
             format_for_path(Path::new("maven-haste.yaml")).unwrap(),
@@ -1643,7 +1719,12 @@ mod tests {
         let pinned = format!(
             "https://raw.githubusercontent.com/Leawind/maven-haste/v{version}/maven-haste.schema.json"
         );
-        for format in [ConfigFormat::Toml, ConfigFormat::Yaml, ConfigFormat::Json] {
+        for format in [
+            ConfigFormat::Toml,
+            ConfigFormat::Yaml,
+            ConfigFormat::Json,
+            ConfigFormat::Jsonc,
+        ] {
             let example = example_config(format);
             assert!(example.contains(&pinned), "{format:?}");
             assert!(
@@ -1688,6 +1769,20 @@ mod tests {
             json_value["repositories"][0]["url"].as_str(),
             Some("https://repo.example/")
         );
+
+        let jsonc_value: serde_json::Value = jsonc_parser::parse_to_serde_value(
+            &example_config(ConfigFormat::Jsonc),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            jsonc_value["storage"]["root"].as_str(),
+            Some("./repository")
+        );
+        assert_eq!(
+            jsonc_value["repositories"][0]["url"].as_str(),
+            Some("https://repo.example/")
+        );
     }
 
     #[test]
@@ -1697,6 +1792,11 @@ mod tests {
             (
                 "maven-haste.json",
                 "{\"storage\":{\"root\":\"repository\"},\"repositories\":[]}",
+            ),
+            (
+                "maven-haste.jsonc",
+                "// defaults
+{\"storage\":{\"root\":\"repository\"},\"repositories\":[],}",
             ),
             (
                 "maven-haste.toml",

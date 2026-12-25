@@ -37,17 +37,17 @@ maven-haste ships as a single command-line tool.
       ghcr.io/leawind/maven-haste
   ```
 
-  The image expects a `maven-haste.toml` (or `.json`/`.yaml`/`.yml`) in the mounted `/etc/maven-haste` directory and stores cached artifacts under `/var/lib/maven-haste`; point `[storage].root` there in the config. The image is published for `linux/amd64` and `linux/arm64`, runs as an unprivileged user, and reports container health through HTTP. Set `[server].bind = "0.0.0.0:8080"` inside a container so the published port is reachable; the built-in health check expects port 8080. Release archives are published with SHA-256 checksum files.
+  The image expects a `maven-haste.toml` (or `.json`/`.jsonc`/`.yaml`/`.yml`) in the mounted `/etc/maven-haste` directory and stores cached artifacts under `/var/lib/maven-haste`; point `[storage].root` there in the config. The image is published for `linux/amd64` and `linux/arm64`, runs as an unprivileged user, and reports container health through HTTP. Set `[server].bind = "0.0.0.0:8080"` inside a container so the published port is reachable; the built-in health check expects port 8080. Release archives are published with SHA-256 checksum files.
 
 ## Running
 
 Generate a config template in the current working directory (never overwrites existing files)
 
 ```bash
-maven-haste config init [--format json|yaml|toml] [PATH]
+maven-haste config init [--format json|jsonc|yaml|toml] [PATH]
 ```
 
-Start using the config in the current working directory; `maven-haste.json`, `maven-haste.toml`, `maven-haste.yaml`, or `maven-haste.yml` is discovered automatically
+Start using the config in the current working directory; `maven-haste.json`, `maven-haste.jsonc`, `maven-haste.toml`, `maven-haste.yaml`, or `maven-haste.yml` is discovered automatically
 
 ```bash
 maven-haste run
@@ -90,7 +90,7 @@ Set `[upstream].offline = true` to serve only cached content. Uncached paths the
 
 > [!TIP]
 >
-> Run `maven-haste config init [PATH]` to create a minimal configuration with only the required keys; the format (TOML, YAML, or JSON) follows the extension of `PATH`, defaulting to YAML (`./maven-haste.yaml`), or pass `--format json|yaml|toml` to choose it explicitly. Field descriptions live in the JSON schema listed below.
+> Run `maven-haste config init [PATH]` to create a minimal configuration with only the required keys; the format (TOML, YAML, JSON, or JSONC) follows the extension of `PATH`, defaulting to YAML (`./maven-haste.yaml`), or pass `--format json|jsonc|yaml|toml` to choose it explicitly. Field descriptions live in the JSON schema listed below.
 
 Recommended steps:
 
@@ -100,7 +100,7 @@ Recommended steps:
 4. Tune cache TTLs, upstream timeouts, concurrency, and circuit breaker parameters to match your network.
 5. Run `maven-haste config check -c <config>` to validate the config, storage directory, and database before starting.
 
-Without `-c/--config`, maven-haste looks for `maven-haste.json`, `maven-haste.toml`, `maven-haste.yaml`, or `maven-haste.yml` in the current directory and the system user config directory. If several files are present in one directory, or files of different formats exist across those directories, it stops and asks for `--config` instead of picking one; files of the same format may exist in both locations, and the working directory wins. The parser is chosen by the file extension (`json`, `yaml`, `yml`, or `toml`); an unsupported or missing extension is an error rather than a TOML fallback. Global flags can temporarily override the listen address or enable debug logging at startup; persistent settings belong in the config file.
+Without `-c/--config`, maven-haste looks for `maven-haste.json`, `maven-haste.jsonc`, `maven-haste.toml`, `maven-haste.yaml`, or `maven-haste.yml` in the current directory and the system user config directory. If several files are present in one directory, or files of different formats exist across those directories, it stops and asks for `--config` instead of picking one; files of the same format may exist in both locations, and the working directory wins. The parser is chosen by the file extension (`json`, `jsonc`, `yaml`, `yml`, or `toml`); an unsupported or missing extension is an error rather than a TOML fallback. JSONC accepts `//` and `/* */` comments and trailing commas on top of JSON. Global flags can temporarily override the listen address or enable debug logging at startup; persistent settings belong in the config file.
 
 ### Hot Reload
 
@@ -129,7 +129,7 @@ The pinned URL points at the tag of the current release, not `main`, so it stays
 
 Write the reference into the config file as:
 
-- JSON: `"$schema": "<reference>"` at the top level.
+- JSON and JSONC: `"$schema": "<reference>"` at the top level.
 - YAML: `$schema: <reference>` at the top level, or `# yaml-language-server: $schema=<reference>` as the first line.
 - TOML: `"$schema" = "<reference>"` at the top level; the quotes are required by TOML and the Even Better TOML extension activates on this key.
 

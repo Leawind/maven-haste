@@ -95,6 +95,7 @@ fn config_init_creates_the_requested_format_without_a_path() {
     let directory = TempDir::new().unwrap();
     for (format, name) in [
         ("json", "maven-haste.json"),
+        ("jsonc", "maven-haste.jsonc"),
         ("yaml", "maven-haste.yaml"),
         ("toml", "maven-haste.toml"),
     ] {
@@ -156,7 +157,7 @@ fn config_example_defaults_to_yaml_and_honors_the_format_flag() {
         example_config("yaml")
     );
 
-    for format in ["json", "yaml", "toml"] {
+    for format in ["json", "jsonc", "yaml", "toml"] {
         let output = Command::new(binary())
             .args(["config", "example", "--format", format])
             .output()
@@ -254,7 +255,7 @@ fn config_init_rejects_unsupported_and_missing_extensions() {
         assert!(!output.status.success(), "{name} must be rejected");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("supported extensions are json, yaml, yml, toml"),
+            stderr.contains("supported extensions are json, jsonc, yaml, yml, toml"),
             "{stderr}"
         );
         assert!(
@@ -361,6 +362,7 @@ fn config_schema_prints_a_valid_json_schema() {
 fn example_config(format: &str) -> String {
     let format = match format {
         "json" => maven_haste::config::ConfigFormat::Json,
+        "jsonc" => maven_haste::config::ConfigFormat::Jsonc,
         "yaml" => maven_haste::config::ConfigFormat::Yaml,
         _ => maven_haste::config::ConfigFormat::Toml,
     };
@@ -382,15 +384,26 @@ fn running_binary_serves_health_endpoint() {
 
 #[test]
 fn reloads_configuration_while_running() {
+    for name in [
+        "maven-haste.toml",
+        "maven-haste.yaml",
+        "maven-haste.json",
+        "maven-haste.jsonc",
+    ] {
+        reloads_configuration_while_running_in(name);
+    }
+}
+
+fn reloads_configuration_while_running_in(name: &str) {
     let upstream = spawn_raw_upstream("artifact-body");
     let directory = TempDir::new().unwrap();
-    let (address, _, _child) = spawn_server(&directory, |bind| {
-        write_reload_config(&directory, bind, &upstream, false);
+    let (address, _, _child) = spawn_server_named(&directory, name, |bind| {
+        write_reload_config(&directory, name, bind, &upstream, false);
     });
     let response = wait_for_response(address, "/maven/com/example/demo/1.0/demo-1.0.jar");
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
 
-    write_reload_config(&directory, &address.to_string(), &upstream, true);
+    write_reload_config(&directory, name, &address.to_string(), &upstream, true);
 
     for attempt in 0..100 {
         let version = format!("9.{attempt}");
@@ -402,30 +415,49 @@ fn reloads_configuration_while_running() {
             let status = wait_for_response(address, "/api/v1/config/reload");
             assert!(
                 status.contains("\"successful_reloads\":1"),
-                "reload status did not report the applied reload: {status}"
+                "reload status did not report the applied reload of {name}: {status}"
             );
             let metrics = wait_for_response(address, "/api/v1/metrics");
             assert!(
                 metrics.contains("maven_haste_config_reloads_total{status=\"ok\"} 1\n"),
-                "metrics did not report the applied reload: {metrics}"
+                "metrics did not report the applied reload of {name}: {metrics}"
             );
             return;
         }
         thread::sleep(Duration::from_millis(50));
     }
-    panic!("configuration reload did not take effect");
+    panic!("configuration reload of {name} did not take effect");
 }
 
-fn write_reload_config(directory: &TempDir, bind: &str, upstream: &str, offline: bool) {
-    std::fs::write(
-        directory.path().join("maven-haste.toml"),
-        format!(
+fn write_reload_config(directory: &TempDir, name: &str, bind: &str, upstream: &str, offline: bool) {
+    let json = format!(
+        r#"{{
+    "server": {{ "bind": "{bind}" }},
+    "storage": {{ "root": "./repository" }},
+    "upstream": {{ "offline": {offline} }},
+    "repositories": [{{ "id": "local", "url": "{upstream}" }}]
+}}
+"#
+    );
+    let content = match name {
+        "maven-haste.toml" => format!(
             "[server]\nbind = '{bind}'\n\n[storage]\nroot = './repository'\n\n\
              [upstream]\noffline = {offline}\n\n\
              [[repositories]]\nid = 'local'\nurl = '{upstream}'\n"
         ),
-    )
-    .unwrap();
+        "maven-haste.yaml" => format!(
+            "server:\n    bind: \"{bind}\"\nstorage:\n    root: ./repository\n\
+             upstream:\n    offline: {offline}\n\
+             repositories:\n    - id: local\n      url: \"{upstream}\"\n"
+        ),
+        "maven-haste.json" => json,
+        "maven-haste.jsonc" => format!(
+            "// Local proxy configuration.\n{}",
+            json.replace("\n}", ",\n}")
+        ),
+        other => panic!("unsupported reload configuration name: {other}"),
+    };
+    std::fs::write(directory.path().join(name), content).unwrap();
 }
 
 #[test]
@@ -683,6 +715,14 @@ fn unused_address() -> SocketAddr {
 /// another process between the probe and the server start is retried with a
 /// new port instead of failing the test.
 fn spawn_server(directory: &TempDir, configure: impl Fn(&str)) -> (SocketAddr, String, KillOnDrop) {
+    spawn_server_named(directory, "maven-haste.toml", configure)
+}
+
+fn spawn_server_named(
+    directory: &TempDir,
+    name: &str,
+    configure: impl Fn(&str),
+) -> (SocketAddr, String, KillOnDrop) {
     for _ in 0..5 {
         let address = unused_address();
         configure(&address.to_string());
@@ -690,7 +730,7 @@ fn spawn_server(directory: &TempDir, configure: impl Fn(&str)) -> (SocketAddr, S
             Command::new(binary())
                 .arg("run")
                 .arg("--config")
-                .arg(directory.path().join("maven-haste.toml"))
+                .arg(directory.path().join(name))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()

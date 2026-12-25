@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file.
 ### Added
 
 - `maven-haste config client gradle` and `maven-haste config client maven` print the client-side hook with the endpoint the loaded configuration serves, so no example file has to be copied out of the source tree. `--install` writes it to the Gradle init directory or to `~/.m2/settings.xml` and refuses to overwrite an existing file, and `--url` points the hook at another address.
+- Configuration files can be written in JSONC (`.jsonc`), which accepts `//` and `/* */` comments and trailing commas alongside JSON syntax. It is discovered, created by `config init --format jsonc`, validated, and hot-reloaded like the other formats.
 
 ### Fixed
 
