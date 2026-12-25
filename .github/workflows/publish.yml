@@ -172,7 +172,23 @@ jobs:
 
             - uses: Swatinem/rust-cache@v2
 
-            - run: cargo publish
+            - name: Check whether the version is already published
+              id: published
+              env:
+                  VERSION: ${{ needs.draft-release.outputs.version }}
+              run: |
+                  set -euo pipefail
+                  status="$(curl -sS -o /dev/null -w '%{http_code}' \
+                    -H 'User-Agent: maven-haste-release-workflow' \
+                    "https://crates.io/api/v1/crates/maven-haste/$VERSION")"
+                  case "$status" in
+                    200) echo "already=true" >> "$GITHUB_OUTPUT" ;;
+                    404) echo "already=false" >> "$GITHUB_OUTPUT" ;;
+                    *) echo "::error::crates.io answered HTTP $status for maven-haste $VERSION"; exit 1 ;;
+                  esac
+
+            - if: steps.published.outputs.already != 'true'
+              run: cargo publish
               env:
                   CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
