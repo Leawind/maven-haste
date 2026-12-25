@@ -104,11 +104,11 @@ Without `-c/--config`, maven-haste looks for `maven-haste.json`, `maven-haste.js
 
 ### Hot Reload
 
-`maven-haste run` keeps watching the configuration file it started with. When the file changes, the new content is parsed using the file extension and applied within about a second:
+`maven-haste run` keeps checking for configuration changes about once a second. It selects the file the same way as at start-up — the `--config` path when one was given, otherwise the default file names in the working directory and the system user configuration directory — and recognizes the format from the file extension on every lookup, so replacing the file with another supported format (for example renaming `maven-haste.toml` to `maven-haste.yaml`) switches to the new file without a restart. When the selected file changes, the new content is parsed using its extension and applied within about a second:
 
 - Reloadable: `[cache]`, `[upstream]`, `[circuit_breaker]`, and `[[repositories]]`, including URLs, routing rules, credentials, custom headers, proxy settings, concurrency, `cache_writes`, and `[upstream].offline`.
 - Requires a restart: `[server]` (`bind` and `base_path`), `[storage]`, and `[logging]`. Changes to these sections are logged and ignored.
-- A file that cannot be parsed or validated, or whose new upstream client cannot be built, is reported and the previous configuration stays active.
+- A file that cannot be parsed or validated, or whose new upstream client cannot be built, is reported and the previous configuration stays active. The same holds when no single configuration file can be found (none exists, or several are present in one directory): the previous configuration stays active and the condition is logged.
 - Reloads never interrupt an active download; new requests see the reloaded settings.
 - `${ENV_VAR}` references are expanded again on reload, so after changing an environment variable, save or touch the file to trigger it.
 - `GET /api/v1/config/reload` reports the attempts since start-up: success and failure counters, the last successful reload, and the last failure with its error.

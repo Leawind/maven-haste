@@ -102,10 +102,11 @@ impl Command {
                 );
                 let reload_tracker = reload::ReloadTracker::default();
                 let reload = reload::spawn(
-                    loaded.path.clone(),
+                    cli.config.clone(),
                     cli.bind,
                     cache.clone(),
                     loaded.config.clone(),
+                    loaded.path.clone(),
                     observed,
                     reload_tracker.clone(),
                 );

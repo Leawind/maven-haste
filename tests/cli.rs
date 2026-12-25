@@ -461,6 +461,62 @@ fn write_reload_config(directory: &TempDir, name: &str, bind: &str, upstream: &s
 }
 
 #[test]
+fn follows_a_configuration_file_replaced_by_another_format() {
+    let upstream = spawn_raw_upstream("artifact-body");
+    let directory = TempDir::new().unwrap();
+    let (address, _, _child) = spawn_server_discovering(&directory, |bind| {
+        write_reload_config(&directory, "maven-haste.toml", bind, &upstream, false);
+    });
+    let response = wait_for_response(address, "/maven/com/example/demo/1.0/demo-1.0.jar");
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+
+    // Write the replacement first so a configuration file is always present,
+    // then drop the old format. The watcher keeps the running settings while
+    // both files exist and switches to the new file once the old one is gone.
+    write_reload_config(
+        &directory,
+        "maven-haste.yaml",
+        &address.to_string(),
+        &upstream,
+        true,
+    );
+    std::fs::remove_file(directory.path().join("maven-haste.toml")).unwrap();
+
+    for attempt in 0..100 {
+        let version = format!("9.{attempt}");
+        let response = wait_for_response(
+            address,
+            &format!("/maven/com/example/demo/{version}/demo-{version}.jar"),
+        );
+        if response.starts_with("HTTP/1.1 503") {
+            let status = wait_for_response(address, "/api/v1/config/reload");
+            assert!(
+                status.contains("\"successful_reloads\":1"),
+                "reload status did not report the replaced file: {status}"
+            );
+            let metrics = wait_for_response(address, "/api/v1/metrics");
+            assert!(
+                metrics.contains("maven_haste_config_reloads_total{status=\"ok\"} 1\n"),
+                "metrics did not report the replaced file: {metrics}"
+            );
+
+            // Without any configuration file left, the settings loaded last
+            // stay active instead of reverting to defaults.
+            std::fs::remove_file(directory.path().join("maven-haste.yaml")).unwrap();
+            thread::sleep(Duration::from_millis(2500));
+            let response = wait_for_response(address, "/maven/com/example/demo/10.0/demo-10.0.jar");
+            assert!(
+                response.starts_with("HTTP/1.1 503"),
+                "the last valid configuration must stay active without a file: {response}"
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the replaced configuration file did not take effect");
+}
+
+#[test]
 fn file_logging_writes_daily_json_access_events() {
     let directory = TempDir::new().unwrap();
     let (address, _, mut child) = spawn_server(&directory, |bind| {
@@ -723,19 +779,38 @@ fn spawn_server_named(
     name: &str,
     configure: impl Fn(&str),
 ) -> (SocketAddr, String, KillOnDrop) {
+    spawn_server_with(directory, Some(name), configure)
+}
+
+/// Spawns the binary without `--config`, so it discovers the configuration in
+/// its working directory the way `maven-haste run` does.
+fn spawn_server_discovering(
+    directory: &TempDir,
+    configure: impl Fn(&str),
+) -> (SocketAddr, String, KillOnDrop) {
+    spawn_server_with(directory, None, configure)
+}
+
+fn spawn_server_with(
+    directory: &TempDir,
+    name: Option<&str>,
+    configure: impl Fn(&str),
+) -> (SocketAddr, String, KillOnDrop) {
     for _ in 0..5 {
         let address = unused_address();
         configure(&address.to_string());
-        let mut child = KillOnDrop(
-            Command::new(binary())
-                .arg("run")
-                .arg("--config")
-                .arg(directory.path().join(name))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = Command::new(binary());
+        command.arg("run");
+        match name {
+            Some(name) => {
+                command.arg("--config").arg(directory.path().join(name));
+            }
+            None => {
+                command.current_dir(directory.path());
+            }
+        }
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = KillOnDrop(command.spawn().unwrap());
         if let Some(response) = wait_for_health(&address, &mut child) {
             return (address, response, child);
         }

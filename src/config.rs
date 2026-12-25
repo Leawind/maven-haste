@@ -160,7 +160,10 @@ fn canonical_config_path(path: &Path) -> Result<PathBuf, ConfigError> {
     })
 }
 
-fn locate(explicit: Option<&Path>) -> Result<PathBuf, ConfigError> {
+/// Resolves the configuration file for an optional explicit `--config` path,
+/// falling back to the default file names in the working directory and the
+/// user configuration directory.
+pub(crate) fn locate(explicit: Option<&Path>) -> Result<PathBuf, ConfigError> {
     let current_dir = env::current_dir()
         .map_err(|error| ConfigError::new(format!("failed to read current directory: {error}")))?;
     if let Some(path) = explicit {
@@ -943,8 +946,7 @@ impl Config {
     }
 
     /// Resolves the configuration path exactly as `load` does, without
-    /// reading it. The reload watcher keeps watching the file the server
-    /// started with instead of discovering a different file later.
+    /// reading it.
     pub fn resolve_path(cli: &Cli) -> Result<PathBuf, ConfigError> {
         locate(cli.config.as_deref())
     }

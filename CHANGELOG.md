@@ -13,6 +13,7 @@ All notable changes to this project are documented in this file.
 ### Fixed
 
 - The start-up summary reports only repositories that really serve no paths, such as one whose rules exclude everything, as origin-only. A repository whose rules exclude a single namespace keeps answering every other path and is no longer described that way.
+- Configuration hot reload looks up the configuration file the same way as at start-up, so replacing it with another supported format (for example renaming `maven-haste.toml` to `maven-haste.yaml`) switches to the new file without a restart. When no single configuration file can be found, the previous settings stay active.
 
 ## [0.3.4]
 

@@ -1,4 +1,4 @@
-//! Configuration hot reload: watch the file the server started with and swap
+//! Configuration hot reload: watch the selected configuration file and swap
 //! reloadable settings without interrupting active requests.
 
 use std::collections::HashSet;
@@ -97,64 +97,102 @@ pub(crate) async fn signature(path: &Path) -> Signature {
     ))
 }
 
-/// Watches `path` until the returned task is aborted. Changes that cannot be
-/// parsed or applied are reported and the previous configuration stays
-/// active.
+/// What the configuration lookup currently selects. A file that is missing
+/// or ambiguous is distinct from an available file so the watcher leaves the
+/// running configuration in place and still notices when a valid file
+/// appears later.
+#[derive(Clone, Debug, PartialEq)]
+enum Watch {
+    File {
+        path: PathBuf,
+        signature: (SystemTime, u64),
+    },
+    Unavailable(String),
+}
+
+/// Locates the configuration file the same way the server did at start-up
+/// and reads its change signature.
+async fn watch(explicit: Option<&Path>) -> Watch {
+    let path = match crate::config::locate(explicit) {
+        Ok(path) => path,
+        Err(error) => return Watch::Unavailable(error.to_string()),
+    };
+    match signature(&path).await {
+        Some(signature) => Watch::File { path, signature },
+        None => Watch::Unavailable(format!(
+            "configuration file {} is unavailable",
+            path.display()
+        )),
+    }
+}
+
+/// Watches the selected configuration file until the returned task is
+/// aborted. Without an explicit `--config` the default file names are looked
+/// up again on every tick, so replacing the file with another supported
+/// format switches to the new file. Changes that cannot be parsed or applied
+/// are reported and the previous configuration stays active; the same holds
+/// while no single configuration file can be found.
 pub(crate) fn spawn(
-    path: PathBuf,
+    explicit: Option<PathBuf>,
     bind: Option<SocketAddr>,
     cache: CacheManager,
     mut current: Config,
-    mut observed: Signature,
+    path: PathBuf,
+    observed: Signature,
     tracker: ReloadTracker,
 ) -> JoinHandle<()> {
+    let mut observed = match observed {
+        Some(signature) => Watch::File { path, signature },
+        None => Watch::Unavailable(format!(
+            "configuration file {} is unavailable",
+            path.display()
+        )),
+    };
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
             interval.tick().await;
-            let signature = signature(&path).await;
-            if signature == observed {
+            let now = watch(explicit.as_deref()).await;
+            if now == observed {
                 continue;
             }
-            observed = signature;
-            if signature.is_none() {
-                tracing::warn!(
-                    path = %path.display(),
-                    "configuration file was removed; keeping the previous configuration"
-                );
-                continue;
-            }
-            match reload_once(&path, bind, &cache, &current) {
-                Ok((loaded, applied)) => {
-                    for warning in &loaded.warnings {
-                        tracing::warn!("{warning}");
-                    }
-                    if !applied.restart_required.is_empty() {
-                        tracing::warn!(
-                            sections = %applied.restart_required.join(", "),
-                            "configuration changes require a restart and were not applied"
+            observed = now.clone();
+            match now {
+                Watch::Unavailable(reason) => {
+                    tracing::warn!("{reason}; keeping the previous configuration");
+                }
+                Watch::File { path, .. } => match reload_once(&path, bind, &cache, &current) {
+                    Ok((loaded, applied)) => {
+                        for warning in &loaded.warnings {
+                            tracing::warn!("{warning}");
+                        }
+                        if !applied.restart_required.is_empty() {
+                            tracing::warn!(
+                                sections = %applied.restart_required.join(", "),
+                                "configuration changes require a restart and were not applied"
+                            );
+                        }
+                        current = loaded.config;
+                        tracker.record_success(current.repositories.len());
+                        tracing::info!(
+                            path = %loaded.path.display(),
+                            applied = %applied.rendered(),
+                            repositories = current.repositories.len(),
+                            offline = current.upstream.offline,
+                            "configuration file reloaded"
                         );
                     }
-                    current = loaded.config;
-                    tracker.record_success(current.repositories.len());
-                    tracing::info!(
-                        path = %loaded.path.display(),
-                        applied = %applied.rendered(),
-                        repositories = current.repositories.len(),
-                        offline = current.upstream.offline,
-                        "configuration file reloaded"
-                    );
-                }
-                Err(error) => {
-                    tracker.record_failure(&error.to_string());
-                    tracing::warn!(
-                        path = %path.display(),
-                        %error,
-                        "configuration reload failed; keeping the previous configuration"
-                    );
-                }
+                    Err(error) => {
+                        tracker.record_failure(&error.to_string());
+                        tracing::warn!(
+                            path = %path.display(),
+                            %error,
+                            "configuration reload failed; keeping the previous configuration"
+                        );
+                    }
+                },
             }
         }
     })
@@ -267,6 +305,26 @@ mod tests {
         assert_eq!(
             status.last_failure.as_ref().unwrap().error,
             "failed to parse configuration"
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_an_explicit_configuration_file_until_it_is_gone() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("maven-haste.toml");
+        fs::write(&path, "[storage]\nroot = 'repository'\n").unwrap();
+
+        let found = watch(Some(&path)).await;
+        let Watch::File { path: watched, .. } = &found else {
+            panic!("expected the written file to be watched, got {found:?}");
+        };
+        assert_eq!(watched, &dunce::canonicalize(&path).unwrap());
+
+        fs::remove_file(&path).unwrap();
+        let gone = watch(Some(&path)).await;
+        assert!(
+            matches!(&gone, Watch::Unavailable(reason) if reason.contains("unavailable")),
+            "unexpected observation: {gone:?}"
         );
     }
 
