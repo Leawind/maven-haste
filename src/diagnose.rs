@@ -65,7 +65,7 @@ impl AccessStats {
     /// cache outcome.
     pub fn hit_rate(&self) -> Option<f64> {
         let served = self.hits + self.misses + self.stale;
-        (served > 0).then(|| self.hits as f64 * 100.0 / served as f64)
+        (served > 0).then_some(self.hits as f64 * 100.0 / served as f64)
     }
 }
 
