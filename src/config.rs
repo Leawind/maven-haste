@@ -308,7 +308,7 @@ pub fn socket_addr_schema(_: &mut SchemaGenerator) -> Schema {
 /// or a list of proxy URLs.
 pub fn proxy_list_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "A proxy URL, or an ordered list of proxy URLs; requests try them in order and move to the next proxy when one cannot be reached.",
+        "description": "A proxy URL, or a list of proxy URLs; requests try them in the listed order, moving to the next proxy when one cannot be reached, unless `proxy_strategy` rotates the starting proxy.",
         "oneOf": [
             {
                 "type": "string",
@@ -693,6 +693,19 @@ impl Default for CacheConfig {
     }
 }
 
+/// How requests pick among the configured upstream proxies.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyStrategy {
+    /// Try the proxies in the configured order, reading the list as a
+    /// preference order. This is the default.
+    #[default]
+    Failover,
+    /// Start each request at the next proxy in turn, spreading concurrent
+    /// requests across the proxies.
+    RoundRobin,
+}
+
 /// Optional upstream settings; omit this table to use the defaults below.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(default)]
@@ -719,9 +732,9 @@ pub struct UpstreamConfig {
     /// while both are waiting.
     #[schemars(range(min = 1))]
     pub foreground_priority_burst: usize,
-    /// Ordered upstream proxies. Requests try each proxy in the listed order
-    /// and move to the next one when a proxy cannot be reached. Accepts a
-    /// single URL or a list of URLs.
+    /// Upstream proxies; accepts a single URL or a list of URLs. Requests
+    /// try them in the listed order and move to the next one when a proxy
+    /// cannot be reached, unless `proxy_strategy` rotates the starting proxy.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -736,6 +749,12 @@ pub struct UpstreamConfig {
     /// after `circuit_breaker.recovery_timeout`.
     #[serde(default = "default_true")]
     pub proxy_fallback: bool,
+    /// How requests choose among the configured proxies: `failover` (the
+    /// default) tries them in the listed order, and `round_robin` starts each
+    /// request at the next proxy so concurrent requests spread across them.
+    /// A request still moves to the next proxy when one cannot be reached.
+    #[serde(default)]
+    pub proxy_strategy: ProxyStrategy,
     /// Optional PEM or DER file with additional root certificates for
     /// upstream TLS connections. Relative paths are resolved against the
     /// configuration file's directory.
@@ -757,6 +776,7 @@ impl Default for UpstreamConfig {
             foreground_priority_burst: 8,
             proxy: Vec::new(),
             proxy_fallback: true,
+            proxy_strategy: ProxyStrategy::Failover,
             ca_bundle: None,
             offline: false,
         }
@@ -2352,6 +2372,52 @@ url = "https://repo.example/"
                 Url::parse("http://127.0.0.1:7890").unwrap(),
                 Url::parse("http://127.0.0.1:7891").unwrap(),
             ]
+        );
+    }
+
+    #[test]
+    fn parses_round_robin_proxy_strategy_and_defaults_to_failover() {
+        let directory = TempDir::new().unwrap();
+        let path = write_config(
+            &directory,
+            r#"
+[storage]
+root = "repository"
+
+[upstream]
+proxy = ["http://127.0.0.1:7890", "http://127.0.0.1:7891"]
+proxy_strategy = "round_robin"
+
+[[repositories]]
+id = "central"
+url = "https://repo.example/"
+"#,
+        );
+        let loaded = Config::load(&cli(&path)).unwrap();
+        assert_eq!(
+            loaded.config.upstream.proxy_strategy,
+            ProxyStrategy::RoundRobin
+        );
+        assert_eq!(loaded.config.upstream.proxy.len(), 2);
+
+        let path = write_config(
+            &directory,
+            r#"
+[storage]
+root = "repository"
+
+[upstream]
+proxy = "http://127.0.0.1:7890"
+
+[[repositories]]
+id = "central"
+url = "https://repo.example/"
+"#,
+        );
+        let loaded = Config::load(&cli(&path)).unwrap();
+        assert_eq!(
+            loaded.config.upstream.proxy_strategy,
+            ProxyStrategy::Failover
         );
     }
 

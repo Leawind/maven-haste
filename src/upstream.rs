@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,9 @@ use tokio::sync::oneshot;
 
 use crate::cache::io::to_hex;
 use crate::circuit::CircuitBreaker;
-use crate::config::{ChecksumPolicy, CircuitBreakerConfig, RepositoryConfig, UpstreamConfig};
+use crate::config::{
+    ChecksumPolicy, CircuitBreakerConfig, ProxyStrategy, RepositoryConfig, UpstreamConfig,
+};
 use crate::diagnostics::{FailureKind, report};
 use crate::error::AppError;
 use crate::routing::RouteEngine;
@@ -37,8 +39,11 @@ struct ProxyEgress {
 
 #[derive(Clone)]
 pub struct UpstreamClient {
-    /// Configured proxies in failover order.
+    /// Configured proxies in the listed order.
     proxies: Arc<[ProxyEgress]>,
+    proxy_strategy: ProxyStrategy,
+    /// Proxy that round-robin starts the next request at.
+    next_proxy: Arc<AtomicUsize>,
     direct_client: Client,
     proxy_fallback: bool,
     offline: bool,
@@ -365,6 +370,8 @@ impl UpstreamClient {
         let repository_headers = build_repository_headers(&repositories)?;
         Ok(Self {
             proxies: proxies.into(),
+            proxy_strategy: config.proxy_strategy,
+            next_proxy: Arc::new(AtomicUsize::new(0)),
             direct_client,
             proxy_fallback: config.proxy_fallback,
             offline: config.offline,
@@ -386,23 +393,42 @@ impl UpstreamClient {
     }
 
     /// Connection paths to try for one upstream request, in order: the
-    /// configured proxies, then a direct connection when the fallback is
-    /// enabled and the repository does not require a proxy. Proxies with an
-    /// open circuit are skipped; when every proxy is skipped, only the direct
-    /// connection is offered.
+    /// proxies in this request's order, then a direct connection when the
+    /// fallback is enabled and the repository does not require a proxy.
+    /// Proxies with an open circuit are skipped; when every proxy is skipped,
+    /// only the direct connection is offered.
     fn egresses(&self, repository: &RepositoryConfig) -> Vec<Egress> {
+        let order = self.proxy_order();
         match proxy_choice(repository.use_proxy, !self.proxies.is_empty()) {
             ProxyChoice::Direct => vec![Egress::Direct],
             ProxyChoice::Proxy if repository.use_proxy == Some(true) || !self.proxy_fallback => {
-                (0..self.proxies.len()).map(Egress::Proxy).collect()
+                order.into_iter().map(Egress::Proxy).collect()
             }
             ProxyChoice::Proxy => {
-                let mut egresses: Vec<_> = (0..self.proxies.len())
+                let mut egresses: Vec<_> = order
+                    .into_iter()
                     .filter(|index| self.proxies[*index].circuit.allow(PROXY_CIRCUIT))
                     .map(Egress::Proxy)
                     .collect();
                 egresses.push(Egress::Direct);
                 egresses
+            }
+        }
+    }
+
+    /// The proxy indexes in the order this request tries them. Failover keeps
+    /// the configured order; round robin rotates the starting point so
+    /// concurrent requests spread across the proxies.
+    fn proxy_order(&self) -> Vec<usize> {
+        let count = self.proxies.len();
+        match self.proxy_strategy {
+            ProxyStrategy::Failover => (0..count).collect(),
+            ProxyStrategy::RoundRobin => {
+                if count == 0 {
+                    return Vec::new();
+                }
+                let start = self.next_proxy.fetch_add(1, Ordering::Relaxed) % count;
+                (0..count).map(|offset| (start + offset) % count).collect()
             }
         }
     }
@@ -1200,6 +1226,14 @@ mod tests {
     }
 
     fn proxied_client(proxies: &[&str], proxy_fallback: bool) -> UpstreamClient {
+        proxied_client_with_strategy(proxies, proxy_fallback, ProxyStrategy::Failover)
+    }
+
+    fn proxied_client_with_strategy(
+        proxies: &[&str],
+        proxy_fallback: bool,
+        proxy_strategy: ProxyStrategy,
+    ) -> UpstreamClient {
         UpstreamClient::new(
             vec![proxied_repository(None)],
             &UpstreamConfig {
@@ -1208,6 +1242,7 @@ mod tests {
                     .map(|proxy| Url::parse(proxy).unwrap())
                     .collect(),
                 proxy_fallback,
+                proxy_strategy,
                 ..UpstreamConfig::default()
             },
             &CircuitBreakerConfig::default(),
@@ -1252,6 +1287,101 @@ mod tests {
             client.egresses(&proxied_repository(None)),
             vec![Egress::Proxy(1), Egress::Direct],
             "an open proxy circuit must be skipped while later proxies are still tried"
+        );
+    }
+
+    #[test]
+    fn round_robin_rotates_the_starting_proxy() {
+        let client = proxied_client_with_strategy(
+            &[
+                "http://127.0.0.1:8/",
+                "http://127.0.0.1:9/",
+                "http://127.0.0.1:10/",
+            ],
+            true,
+            ProxyStrategy::RoundRobin,
+        );
+        let repository = proxied_repository(None);
+        assert_eq!(
+            client.egresses(&repository),
+            vec![
+                Egress::Proxy(0),
+                Egress::Proxy(1),
+                Egress::Proxy(2),
+                Egress::Direct
+            ]
+        );
+        assert_eq!(
+            client.egresses(&repository),
+            vec![
+                Egress::Proxy(1),
+                Egress::Proxy(2),
+                Egress::Proxy(0),
+                Egress::Direct
+            ]
+        );
+        assert_eq!(
+            client.egresses(&repository),
+            vec![
+                Egress::Proxy(2),
+                Egress::Proxy(0),
+                Egress::Proxy(1),
+                Egress::Direct
+            ]
+        );
+        assert_eq!(
+            client.egresses(&repository),
+            vec![
+                Egress::Proxy(0),
+                Egress::Proxy(1),
+                Egress::Proxy(2),
+                Egress::Direct
+            ],
+            "the rotation wraps around"
+        );
+    }
+
+    #[test]
+    fn round_robin_skips_proxies_with_an_open_circuit() {
+        let client = proxied_client_with_strategy(
+            &[
+                "http://127.0.0.1:8/",
+                "http://127.0.0.1:9/",
+                "http://127.0.0.1:10/",
+            ],
+            true,
+            ProxyStrategy::RoundRobin,
+        );
+        let repository = proxied_repository(None);
+        for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+            client.proxies[1].circuit.record_failure(PROXY_CIRCUIT);
+        }
+        assert_eq!(
+            client.egresses(&repository),
+            vec![Egress::Proxy(0), Egress::Proxy(2), Egress::Direct]
+        );
+        assert_eq!(
+            client.egresses(&repository),
+            vec![Egress::Proxy(2), Egress::Proxy(0), Egress::Direct],
+            "the rotation keeps going around the open proxy"
+        );
+    }
+
+    #[test]
+    fn round_robin_keeps_the_proxies_when_the_fallback_is_disabled() {
+        let client = proxied_client_with_strategy(
+            &["http://127.0.0.1:8/", "http://127.0.0.1:9/"],
+            false,
+            ProxyStrategy::RoundRobin,
+        );
+        let repository = proxied_repository(None);
+        assert_eq!(
+            client.egresses(&repository),
+            vec![Egress::Proxy(0), Egress::Proxy(1)]
+        );
+        assert_eq!(
+            client.egresses(&repository),
+            vec![Egress::Proxy(1), Egress::Proxy(0)]
         );
     }
 

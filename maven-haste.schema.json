@@ -120,6 +120,21 @@
             },
             "type": "object"
         },
+        "ProxyStrategy": {
+            "description": "How requests pick among the configured upstream proxies.",
+            "oneOf": [
+                {
+                    "const": "failover",
+                    "description": "Try the proxies in the configured order, reading the list as a\npreference order. This is the default.",
+                    "type": "string"
+                },
+                {
+                    "const": "round_robin",
+                    "description": "Start each request at the next proxy in turn, spreading concurrent\nrequests across the proxies.",
+                    "type": "string"
+                }
+            ]
+        },
         "RepositoryConfig": {
             "additionalProperties": false,
             "description": "One upstream Maven repository; at least one entry is required.",
@@ -307,7 +322,7 @@
                     "type": "boolean"
                 },
                 "proxy": {
-                    "description": "Ordered upstream proxies. Requests try each proxy in the listed order\nand move to the next one when a proxy cannot be reached. Accepts a\nsingle URL or a list of URLs.",
+                    "description": "Upstream proxies; accepts a single URL or a list of URLs. Requests\ntry them in the listed order and move to the next one when a proxy\ncannot be reached, unless `proxy_strategy` rotates the starting proxy.",
                     "oneOf": [
                         {
                             "format": "uri",
@@ -326,6 +341,11 @@
                     "default": true,
                     "description": "Try the upstream repositories directly when none of the configured\nproxies can be reached; defaults to `true`. Repositories with\n`use_proxy = true` keep using the proxies, and a proxy is retried\nafter `circuit_breaker.recovery_timeout`.",
                     "type": "boolean"
+                },
+                "proxy_strategy": {
+                    "$ref": "#/$defs/ProxyStrategy",
+                    "default": "failover",
+                    "description": "How requests choose among the configured proxies: `failover` (the\ndefault) tries them in the listed order, and `round_robin` starts each\nrequest at the next proxy so concurrent requests spread across them.\nA request still moves to the next proxy when one cannot be reached."
                 },
                 "read_timeout": {
                     "default": "1m",
@@ -400,6 +420,7 @@
                 "max_concurrency": 32,
                 "offline": false,
                 "proxy_fallback": true,
+                "proxy_strategy": "failover",
                 "read_timeout": "1m"
             }
         }

@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file.
 
 - `maven-haste config client gradle` and `maven-haste config client maven` print the client-side hook with the endpoint the loaded configuration serves, so no example file has to be copied out of the source tree. `--install` writes it to the Gradle init directory or to `~/.m2/settings.xml` and refuses to overwrite an existing file, and `--url` points the hook at another address.
 - Configuration files can be written in JSONC (`.jsonc`), which accepts `//` and `/* */` comments and trailing commas alongside JSON syntax. It is discovered, created by `config init --format jsonc`, validated, and hot-reloaded like the other formats.
+- `[upstream].proxy_strategy` chooses how requests use the proxy list: `failover` (the default) tries the proxies in the listed order, and `round_robin` starts each request at the next proxy so concurrent downloads spread across the available proxies. An unreachable proxy still hands the request to the next one, and proxies with an open circuit are skipped.
 
 ### Fixed
 
