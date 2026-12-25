@@ -47,12 +47,12 @@ jobs:
                       archive: maven-haste-aarch64-unknown-linux-gnu.tar.gz
                       binary: maven-haste
                     - name: x86_64-apple-darwin
-                      os: macos-latest
+                      os: macos-15
                       target: x86_64-apple-darwin
                       archive: maven-haste-x86_64-apple-darwin.tar.gz
                       binary: maven-haste
                     - name: aarch64-apple-darwin
-                      os: macos-latest
+                      os: macos-15
                       target: aarch64-apple-darwin
                       archive: maven-haste-aarch64-apple-darwin.tar.gz
                       binary: maven-haste
